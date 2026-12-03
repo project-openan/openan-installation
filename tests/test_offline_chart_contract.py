@@ -573,6 +573,28 @@ def test_offline_installer_database_menu_is_chart_data_driven():
     assert 'bundleImage: "library/mysql:8.4.3"' in chart
 
 
+def test_gen_certs_tool_resolves_inside_the_bundle():
+    # Issue #67: the scripts resolved the gen_certs tool via
+    # REPO_ROOT="$BUNDLE_DIR/../.." — a source-tree-only relative path
+    # that breaks on any machine other than the build machine. The tool
+    # now ships INSIDE the bundle ($BUNDLE_DIR/tool/) and the scripts
+    # reference it there; the builder copies from the repo root
+    # (where the tools actually live after 1c6367f), not from the
+    # offline-install subdirectory (which only has a stale symlink).
+    for script in ("containerized/offline-install/scripts/check-env.sh",
+                   "containerized/offline-install/scripts/install.sh"):
+        text = (ROOT / script).read_text(encoding="utf-8")
+        # The tool is referenced inside the bundle, not two levels outside.
+        assert "$BUNDLE_DIR/tool/gen_certs_offline.py" in text, script
+        # The source-tree-only REPO_ROOT resolution is gone.
+        assert 'REPO_ROOT="$(cd "$BUNDLE_DIR/../.." && pwd)"' not in text, script
+        assert "$REPO_ROOT/tool/" not in text, script
+    # The builder copies from the repo root, not from the (stale) subdirectory.
+    builder = (ROOT / "containerized/offline-install/build/build-offline.sh").read_text(encoding="utf-8")
+    assert 'cp -r "$REPO_ROOT/tool" "$BUNDLE/tool"' in builder
+    assert 'cp -r "$OFFLINE_SRC/tool" "$BUNDLE/tool"' not in builder
+
+
 def test_oc_verify_client_follows_values():
     # The OC image defaults to ORCH_VERIFY_CLIENT=true; without the configmap
     # override, the OC always requires client certificates regardless of the

@@ -16,8 +16,9 @@ set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUNDLE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-# Shared tools live at the repo root, one level up from the bundle.
-REPO_ROOT="$(cd "$BUNDLE_DIR/../.." && pwd)"
+# The gen_certs tool ships INSIDE the bundle ($BUNDLE_DIR/tool/); the old
+# $BUNDLE_DIR/../.. path only worked when the bundle was still in the
+# source tree's build/dist/ (issue #67).
 # shellcheck source=lib/common.sh
 . "$SCRIPT_DIR/lib/common.sh"
 
@@ -110,7 +111,7 @@ else
         else
             fail "python3 not found — required to generate certificates (tool/gen_certs_offline.py)"
         fi
-        if [ -x "$REPO_ROOT/tool/gen_certs_offline.py" ] || [ -f "$REPO_ROOT/tool/gen_certs_offline.py" ]; then
+        if [ -x "$BUNDLE_DIR/tool/gen_certs_offline.py" ] || [ -f "$BUNDLE_DIR/tool/gen_certs_offline.py" ]; then
             pass "tool/gen_certs_offline.py bundled"
         else
             fail "tool/gen_certs_offline.py missing from the bundle"
