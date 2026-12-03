@@ -778,12 +778,17 @@ emit_db_storage() {
     echo "    repository: ${REG_HOST}/$(REF_REPO "$REGISTRY_CENTER_IMAGE")"
     echo "    tag: $(REF_TAG "$REGISTRY_CENTER_IMAGE")"
     echo "    pullPolicy: IfNotPresent"
-    if [ "$HTTPS_ENABLED" = "true" ]; then
-        echo "  tls:"
-        echo "    mode: secret"
-        echo "    existingSecret: \"${RC_TLS_SECRET}\""
-        echo "  ingressClientSecret: \"${INGRESS_CLIENT_SECRET}\""
-    fi
+     if [ "$HTTPS_ENABLED" = "true" ]; then
+         echo "  tls:"
+         echo "    mode: secret"
+         echo "    existingSecret: \"${RC_TLS_SECRET}\""
+         echo "  ingressClientSecret: \"${INGRESS_CLIENT_SECRET}\""
+     else
+         # Explicit off: without this the chart default (tls.mode: auto)
+         # generates and mounts a certificate nobody uses (issue #68).
+         echo "  tls:"
+         echo "    mode: off"
+     fi
     if [ -n "$REGISTRY_CHAT_MODEL" ]; then
         echo "  llm:"
         echo "    chat:"
@@ -803,18 +808,21 @@ emit_db_storage() {
     echo "    pullPolicy: IfNotPresent"
     echo "  admin:"
     echo "    existingSecret: openan-admin"
-    if [ "$HTTPS_ENABLED" = "true" ]; then
-        echo "  tls:"
-        echo "    mode: secret"
-        echo "    existingSecret: \"${OC_TLS_SECRET}\""
-        echo "  ingressClientSecret: \"${INGRESS_CLIENT_SECRET}\""
-        if [ -n "$REGISTRY_CLIENT_SECRET" ]; then
-            echo "  clientVerifyServer: true"
-            echo "  registryClientSecret: \"${REGISTRY_CLIENT_SECRET}\""
-        else
-            echo "  clientVerifyServer: false"
-        fi
-    fi
+     if [ "$HTTPS_ENABLED" = "true" ]; then
+         echo "  tls:"
+         echo "    mode: secret"
+         echo "    existingSecret: \"${OC_TLS_SECRET}\""
+         echo "  ingressClientSecret: \"${INGRESS_CLIENT_SECRET}\""
+         if [ -n "$REGISTRY_CLIENT_SECRET" ]; then
+             echo "  clientVerifyServer: true"
+             echo "  registryClientSecret: \"${REGISTRY_CLIENT_SECRET}\""
+         else
+             echo "  clientVerifyServer: false"
+         fi
+     else
+         echo "  tls:"
+         echo "    mode: off"
+     fi
     if [ -n "$ORCH_CHAT_MODEL" ]; then
         echo "  llm:"
         echo "    chat:"

@@ -116,7 +116,7 @@ spec:
           mountPath: /opt/registry-center/etc/config/models.yaml
           subPath: models.yaml
           readOnly: true
-        {{- if ne .Values.registry.tls.mode "off" }}
+        {{- if and .Values.https.enabled (ne .Values.registry.tls.mode "off") }}
         {{- /* Per-file subPath mounts keep the image's etc/ssl directory (0700,
              owned by UID 10001). A whole-directory secret mount replaces it
              with a kubelet-created 0755 root, which the service's TLS
@@ -140,7 +140,7 @@ spec:
       - name: models-config
         configMap:
           name: registry-center-models
-      {{- if ne .Values.registry.tls.mode "off" }}
+      {{- if and .Values.https.enabled (ne .Values.registry.tls.mode "off") }}
       - name: tls-certs
         secret:
           {{- if eq .Values.registry.tls.mode "auto" }}

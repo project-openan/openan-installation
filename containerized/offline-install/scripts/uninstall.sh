@@ -150,12 +150,41 @@ uninstall_k8s() {
     fi
 
     # ------------------------------------------------------------------
-    # 5. MetalLB pool
+    # 5. MetalLB pool (shared cluster infrastructure)
     # ------------------------------------------------------------------
     if "$KUBECTL" get crd ipaddresspools.metallb.io >/dev/null 2>&1; then
-        if ask_yes_no "Remove the OpenAN MetalLB pool (openan-pool / openan-l2)?" "yes"; then
+        # The pool is cluster-wide shared infrastructure: LoadBalancer
+        # services OUTSIDE the openan namespace may hold addresses from it.
+        # List them and refuse the deletion when any exist (issue #69).
+        pool_users="$("$KUBECTL" get svc -A -o json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except (json.JSONDecodeError, ValueError):
+    sys.exit(0)
+pool_ns = sys.argv[1] if len(sys.argv) > 1 else "openan"
+for svc in data.get("items", []):
+    ns = svc.get("metadata", {}).get("namespace", "")
+    if ns == pool_ns:
+        continue
+    if svc.get("spec", {}).get("type") != "LoadBalancer":
+        continue
+    ingress = svc.get("status", {}).get("loadBalancer", {}).get("ingress", [])
+    if ingress:
+        print(f"{ns}/{svc[\"metadata\"][\"name\"]}")' "$ns" 2>/dev/null || true)"
+        if [ -n "$pool_users" ]; then
+            log_warn "MetalLB pool openan-pool is still used by services outside $ns:"
+            echo "$pool_users" | while IFS= read -r line; do
+                log_warn "  $line"
+            done
+            log_info "Skipping the MetalLB pool removal (shared infrastructure)."
+        elif ask_yes_no "Remove the OpenAN MetalLB pool (openan-pool / openan-l2)? \
+Shared infrastructure — other LoadBalancer services will lose their addresses." "no"; then
             "$KUBECTL" -n metallb-system delete ipaddresspool openan-pool --ignore-not-found --timeout=60s 2>/dev/null || true
             "$KUBECTL" -n metallb-system delete l2advertisement openan-l2 --ignore-not-found --timeout=60s 2>/dev/null || true
+            log_info "MetalLB pool and L2 advertisement removed."
+        else
+            log_info "MetalLB pool preserved."
         fi
         log_info "MetalLB itself was NOT uninstalled. Remove it manually if unused:"
         log_info "  kubectl delete -f $BUNDLE_DIR/deps/manifests/metallb-native.yaml"

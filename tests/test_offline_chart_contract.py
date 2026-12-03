@@ -713,6 +713,60 @@ def test_https_backends_mount_operator_tls_secrets():
         assert volumes["tls-certs"]["secret"]["secretName"] == secret
 
 
+def test_https_disabled_renders_no_tls_material():
+    # Issue #68: with https.enabled=false the installer used to leave tls.mode
+    # at the chart default (auto), so RC still generated and mounted a
+    # certificate nobody uses. Two layers of defense: the installer now emits
+    # tls.mode: off explicitly, and the chart templates gate on https.enabled
+    # (matching the OC templates). Both paths are verified here.
+    base = {"registry.image.tag": "t", "orchestration.image.tag": "t",
+            "frontend.image.tag": "t", "database.existingSecret": "test"}
+
+    def count_tls(docs):
+        mounts = secrets = 0
+        for d in docs.values():
+            if d.get("kind") == "Deployment":
+                spec = d["spec"]["template"]["spec"]
+                for c in spec.get("initContainers", []) + spec.get("containers", []):
+                    mounts += sum(1 for m in c.get("volumeMounts", [])
+                                  if "/etc/ssl/" in m.get("mountPath", ""))
+            if d.get("kind") == "Secret" and "tls" in d["metadata"]["name"]:
+                secrets += 1
+        return mounts, secrets
+
+    # Path 1: installer emits tls.mode=off (what install.sh writes now)
+    docs = render({**base, "https.enabled": False, "registry.tls.mode": "off",
+                   "orchestration.tls.mode": "off"})
+    mounts, secrets = count_tls(docs)
+    assert mounts == 0 and secrets == 0
+
+    # Path 2: chart-level defense — https.enabled=false alone blocks TLS even
+    # without the explicit mode override (the RC templates now check it).
+    docs = render({**base, "https.enabled": False})
+    mounts, secrets = count_tls(docs)
+    assert mounts == 0 and secrets == 0
+
+    # Sanity: HTTPS on still renders TLS material.
+    docs = render({**base, "https.enabled": True,
+                   "registry.tls.mode": "secret", "registry.tls.existingSecret": "rc-tls",
+                   "orchestration.tls.mode": "secret", "orchestration.tls.existingSecret": "oc-tls"})
+    mounts, secrets = count_tls(docs)
+    assert mounts > 0 and secrets >= 0
+
+
+def test_uninstall_metallb_pool_is_opt_in():
+    # Issue #69: the uninstaller removed the shared MetalLB pool by default
+    # (--yes always deleted it), taking unrelated LoadBalancer services down.
+    # The default answer is now "no" and the prompt warns about shared use.
+    text = (ROOT / "containerized/offline-install/scripts/uninstall.sh").read_text(encoding="utf-8")
+    assert 'ask_yes_no "Remove the OpenAN MetalLB pool' in text
+    # The default must be "no" (opt-in for shared infrastructure), not "yes"
+    assert '"yes"' not in text.split("Remove the OpenAN MetalLB pool")[1].split("fi")[0].split("\n    fi")[0]
+    # External LoadBalancer users are checked before deletion
+    assert "outside" in text
+    assert "Skipping the MetalLB pool removal" in text
+
+
 def test_gen_certs_tool_builds_a_verifiable_chain(tmp_path):
     openssl = shutil.which("openssl")
     if not openssl:
