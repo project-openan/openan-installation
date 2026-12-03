@@ -122,32 +122,6 @@ spec:
               key: {{ ternary $model.existingSecretKey (printf "llm-%s-api-key" $cap) (not (empty $model.existingSecret)) }}
         {{- end }}
         {{- end }}
-        {{- if .Values.orchestration.llm.embed.apiKey }}
-        - name: LLM_EMBED_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: orchestration-center-secret
-              key: llm-embed-api-key
-        {{- else if .Values.orchestration.llm.embed.existingSecret }}
-        - name: LLM_EMBED_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: {{ .Values.orchestration.llm.embed.existingSecret }}
-              key: {{ .Values.orchestration.llm.embed.existingSecretKey }}
-        {{- end }}
-        {{- if .Values.orchestration.llm.rerank.apiKey }}
-        - name: LLM_RERANK_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: orchestration-center-secret
-              key: llm-rerank-api-key
-        {{- else if .Values.orchestration.llm.rerank.existingSecret }}
-        - name: LLM_RERANK_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: {{ .Values.orchestration.llm.rerank.existingSecret }}
-              key: {{ .Values.orchestration.llm.rerank.existingSecretKey }}
-        {{- end }}
         startupProbe:
           {{- toYaml .Values.orchestration.startupProbe | nindent 10 }}
         livenessProbe:
