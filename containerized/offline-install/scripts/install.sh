@@ -23,8 +23,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUNDLE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-# Shared tools (gen_certs_offline.py, etc.) live at the repo root, one level up.
-REPO_ROOT="$(cd "$BUNDLE_DIR/../.." && pwd)"
+# The gen_certs tool ships INSIDE the bundle ($BUNDLE_DIR/tool/); the old
+# $BUNDLE_DIR/../.. path only worked when the bundle was still in the
+# source tree's build/dist/ (issue #67).
 # shellcheck source=lib/common.sh
 . "$SCRIPT_DIR/lib/common.sh"
 
@@ -631,7 +632,7 @@ if [ "$HTTPS_ENABLED" = "true" ]; then
             GEN_ARGS+=(--ingress-ip "$REGISTRY_NODE_IP")
         fi
         log_info "Generating self-signed certificates (openssl)..."
-        python3 "$REPO_ROOT/tool/gen_certs_offline.py" "${GEN_ARGS[@]}" || {
+        python3 "$BUNDLE_DIR/tool/gen_certs_offline.py" "${GEN_ARGS[@]}" || {
             log_error "Certificate generation failed (openssl and python3 are required)"
             exit 1
         }

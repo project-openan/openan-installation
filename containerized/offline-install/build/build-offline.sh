@@ -138,7 +138,10 @@ mkdir -p "$BUNDLE/images" "$BUNDLE/deps/bin" "$BUNDLE/deps/manifests"
 log_step "Assembling bundle at $BUNDLE"
 cp -r "$OFFLINE_SRC/scripts" "$BUNDLE/scripts"
 cp -r "$OFFLINE_SRC/chart" "$BUNDLE/chart"
-cp -r "$OFFLINE_SRC/tool" "$BUNDLE/tool"
+# The gen_certs tools live at the repo root (moved there by 1c6367f);
+# $OFFLINE_SRC/tool only has a stale symlink — copy from $REPO_ROOT so the
+# bundle carries the actual files (issue #67).
+cp -r "$REPO_ROOT/tool" "$BUNDLE/tool"
 cp -r "$OFFLINE_SRC/docs" "$BUNDLE/docs"
 cp "$OFFLINE_SRC/README.md" "$BUNDLE/README.md" 2>/dev/null || true
 cp "$OFFLINE_SRC/config.env.example" "$BUNDLE/config.env.example"
