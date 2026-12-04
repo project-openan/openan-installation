@@ -488,6 +488,37 @@ def test_no_default_database_password():
     assert env["POSTGRES_PASSWORD"]["value"] == "operator-set-secret"
 
 
+def test_oc_llm_env_no_duplicates_with_keys():
+    # Issue #65: when embed/rerank apiKey or existingSecret is non-empty,
+    # the generic range loop AND stale dedicated embed/rerank sections both
+    # rendered LLM_EMBED_API_KEY / LLM_RERANK_API_KEY — the duplicate env
+    # entries made helm upgrade fail on $setElementOrder (the API server
+    # rejects a patch list with two unanchored same-name elements). The
+    # dedicated sections are removed; each env name must appear exactly once
+    # for both injection paths (apiKey inline and existingSecret reference).
+    from collections import Counter
+    for extra in (
+        {"orchestration.llm.embed.apiKey": "sk-embed",
+         "orchestration.llm.rerank.apiKey": "sk-rerank"},
+        {"orchestration.llm.embed.existingSecret": "llm-keys",
+         "orchestration.llm.embed.existingSecretKey": "embed-key",
+         "orchestration.llm.rerank.existingSecret": "llm-keys",
+         "orchestration.llm.rerank.existingSecretKey": "rerank-key"},
+    ):
+        docs = render({"orchestration.llm.embed.model": "text-embedding-v3",
+                       "orchestration.llm.embed.url": "http://test/v1/embeddings",
+                       "orchestration.llm.rerank.model": "gte-rerank",
+                       "orchestration.llm.rerank.url": "http://test/v1/rerank",
+                       **extra})
+        container = docs["Deployment/orchestration-center"]["spec"]["template"]["spec"]["containers"][0]
+        names = [e["name"] for e in container["env"]]
+        dupes = {k: v for k, v in Counter(names).items() if v > 1}
+        assert not dupes, f"duplicate env entries: {dupes}"
+        assert names.count("LLM_EMBED_API_KEY") == 1
+        assert names.count("LLM_RERANK_API_KEY") == 1
+        assert names.count("LLM_CHAT_API_KEY") <= 1
+
+
 def test_oc_probes_are_tcp_socket_on_the_named_port():
     # OC has no unauthenticated HTTP endpoint (all routes return 401), so
     # the liveness signal is the TCP listener; every kubelet exec probe
