@@ -171,7 +171,8 @@ for svc in data.get("items", []):
         continue
     ingress = svc.get("status", {}).get("loadBalancer", {}).get("ingress", [])
     if ingress:
-        print(f"{ns}/{svc[\"metadata\"][\"name\"]}")' "$ns" 2>/dev/null || true)"
+        name = svc.get("metadata", {}).get("name", "")
+        print(ns + "/" + name)' "$ns" 2>/dev/null || true)"
         if [ -n "$pool_users" ]; then
             log_warn "MetalLB pool openan-pool is still used by services outside $ns:"
             echo "$pool_users" | while IFS= read -r line; do
