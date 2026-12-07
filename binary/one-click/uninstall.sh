@@ -291,6 +291,21 @@ OPENAN_UNITS=(openan-registry-center.service openan-orchestration-center.service
 # the nginx proxy bundles; the webroot; and the exact nginx, MySQL PID and
 # systemd files this installer writes.
 # =============================================================================
+# purge_canonical_path <absolute path> — the same path without "." components.
+# install.sh records its default credential file as "<install dir>/./integration_credentials.conf";
+# purge_path_valid refuses "." components, so without this step --purge left the
+# credential file behind. ".." components are kept and still refused there.
+purge_canonical_path() {
+    local path="$1" part out="" _canonical_parts=()
+    case "${path}" in /*) ;; *) printf '%s\n' "${path}"; return 0 ;; esac
+    IFS=/ read -r -a _canonical_parts <<< "${path#/}"
+    for part in "${_canonical_parts[@]}"; do
+        [ "${part}" = "." ] && continue
+        out="${out}/${part}"
+    done
+    printf '%s\n' "${out}"
+}
+
 purge_path_valid() {
     local path="$1" part
     local -a parts=()
@@ -320,6 +335,12 @@ purge_path_allowed() {
         /var/www/openan) return 0 ;;
         /etc/nginx/pki/registry|/etc/nginx/pki/registry/*|/etc/nginx/pki/orch|/etc/nginx/pki/orch/*) return 0 ;;
         /etc/nginx/conf.d/openan.conf|/var/run/mysqld/openan.pid) return 0 ;;
+        # Package repository configurations install.sh adds for the bundled database
+        # (only the ones the installation record names as created by the installation).
+        /etc/apt/sources.list.d/mysql.list|/usr/share/keyrings/mysql.gpg) return 0 ;;
+        /etc/apt/sources.list.d/pgdg.list|/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg) return 0 ;;
+        # Directories of the database packages, once the packages are gone
+        /etc/postgresql|/var/lib/postgresql|/var/log/postgresql|/etc/mysql|/var/log/mysql) return 0 ;;
         /etc/systemd/system/openan-registry-center.service|/etc/systemd/system/openan-orchestration-center.service) return 0 ;;
     esac
     return 1
@@ -378,13 +399,18 @@ purge_remove_path() {
 # the bundled database (install_postgresql15 / install_mysql84), limited to
 # those actually present on this host. Each is removed on its own by
 # remove_database_packages: one failure is a warning, not an abort.
+# On Debian the versioned PostgreSQL packages pull in postgresql-common and
+# postgresql-client-common as dependencies; they belong to the list when no
+# other PostgreSQL version is installed that would still need them.
 database_packages() {
-    local flavor="$1" pkg
+    local flavor="$1" pkg other
     local -a candidates=() present=()
     if [ "${flavor}" = "postgresql" ]; then
         candidates=(postgresql-15 postgresql-client-15 postgresql15-server postgresql15 postgresql-server postgresql)
     else
-        candidates=(mysql-server mysql-community-server mysql-client mysql-community-client)
+        # mysql-server and mysql-client are metapackages; the server, the client
+        # and their plugins come in the *-core packages that depend on them.
+        candidates=(mysql-server mysql-community-server mysql-client mysql-community-client mysql-community-server-core mysql-community-client-core mysql-community-client-plugins mysql-common)
     fi
     for pkg in "${candidates[@]}"; do
         if command -v dpkg >/dev/null 2>&1 && dpkg -s "${pkg}" 2>/dev/null | grep -q 'Status: install ok installed'; then
@@ -393,6 +419,14 @@ database_packages() {
             present+=("${pkg}")
         fi
     done
+    if [ "${flavor}" = "postgresql" ] && command -v dpkg >/dev/null 2>&1 && [ "${#present[@]}" -gt 0 ]; then
+        other="$(dpkg-query -W -f='${Package} ${db:Status-Abbrev}\n' 'postgresql-[0-9]*' 'postgresql-client-[0-9]*' 2>/dev/null | awk '$2 == "ii" && $1 != "postgresql-15" && $1 != "postgresql-client-15" {print $1}' | tr '\n' ' ')"
+        if [ -z "${other}" ]; then
+            for pkg in postgresql-common postgresql-client-common; do
+                if dpkg -s "${pkg}" 2>/dev/null | grep -q 'Status: install ok installed'; then present+=("${pkg}"); fi
+            done
+        fi
+    fi
     printf '%s' "${present[*]}"
 }
 
@@ -405,8 +439,21 @@ remove_database_packages() {
     fi
     read -r -a packages <<< "${PURGE_PACKAGES}"
     if command -v apt-get >/dev/null 2>&1; then
+        local planned removal
+        planned="$(printf '%s\n' "${packages[@]}")"
         for pkg in "${packages[@]}"; do
-            if run_sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y "${pkg}"; then
+            # purge, not remove: the package's configuration files go as well
+            # instead of staying behind in the "removed, config remaining" state.
+            # A package is only purged when that would remove nothing else:
+            # another package on this host may still depend on it.
+            removal="$(run_sudo apt-get -s purge "${pkg}" 2>/dev/null | sed -n '/will be REMOVED:/,/^[0-9]* upgraded/p' | grep -E '^[[:space:]]+[a-z0-9]' | sed -E 's/^[[:space:]]+//; s/[\[*].*//' | sort -u)"
+            extra=""
+            [ -n "${removal}" ] && extra="$(printf '%s\n' "${removal}" | comm -23 - <(printf '%s\n' "${planned}" | sort -u))"
+            if [ -n "${extra}" ]; then
+                echo "  [WARN] Kept package ${pkg}: removing it would also remove $(printf '%s' "${extra}" | tr '\n' ' ')."
+                continue
+            fi
+            if run_sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y "${pkg}"; then
                 echo "  [OK]   Removed package ${pkg}."
             else
                 echo "  [WARN] Could not remove package ${pkg}; remove it manually. The other removals continue."
@@ -521,12 +568,13 @@ DB_DATA_DIR="$(state_get DB_DATA_DIR)"
 DB_PREEXISTING="$(state_get DB_DATA_PREEXISTED)"
 DB_MANAGED_BY="$(state_get DB_MANAGED_BY)"
 CONFIG_FILE_RECORDED="$(state_get CONFIG_FILE)"
-CREDENTIAL_FILE_RECORDED="$(state_get REGISTRY_CREDENTIAL_FILE)"
+CREDENTIAL_FILE_RECORDED="$(purge_canonical_path "$(state_get REGISTRY_CREDENTIAL_FILE)")"
 # Without a record (an installation made before it existed) the default
 # locations beside install.sh apply; files given through --config elsewhere are
 # unknown to this script and stay.
 [ -n "${CONFIG_FILE_RECORDED}" ] || CONFIG_FILE_RECORDED="${WORK_DIR}/config.env"
 [ -n "${CREDENTIAL_FILE_RECORDED}" ] || CREDENTIAL_FILE_RECORDED="${WORK_DIR}/integration_credentials.conf"
+CONFIG_FILE_RECORDED="$(purge_canonical_path "${CONFIG_FILE_RECORDED}")"
 # This installation owns the bundled database only if it created the cluster.
 # A cluster that existed before the first installation may serve other
 # applications: it is neither stopped nor purged.
@@ -573,7 +621,7 @@ fi
 # Check nginx
 SCAN_NGINX=""
 if pgrep -x nginx >/dev/null 2>&1; then
-    SCAN_NGINX="  stop nginx process\n"
+    SCAN_NGINX="  reload nginx (it keeps serving the other sites of this host)\n"
 fi
 if [ -f "${NGINX_CONF_DEST}" ]; then
     SCAN_NGINX="${SCAN_NGINX}  delete ${NGINX_CONF_DEST}\n"
@@ -623,6 +671,23 @@ PURGE_LABELS=()
 # Paths of the last step (local toolchains, portal cache, configuration).
 PURGE_FINAL_PATHS=()
 PURGE_FINAL_LABELS=()
+# database_repository_files — "path|label" of the package repository
+# configurations that install.sh created for the bundled database of this
+# installation. The installation record names them; a repository configuration
+# that existed before the installation is not recorded and is never removed.
+database_repository_files() {
+    local repo
+    for repo in $(state_get DB_REPOSITORIES_CREATED); do
+        case "${repo}" in
+            pgdg)
+                printf '%s|%s\n' /etc/apt/sources.list.d/pgdg.list "PostgreSQL repository source of this installation" \
+                    /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg "PostgreSQL repository key of this installation" ;;
+            mysql)
+                printf '%s|%s\n' /etc/apt/sources.list.d/mysql.list "MySQL repository source of this installation" \
+                    /usr/share/keyrings/mysql.gpg "MySQL repository key of this installation" ;;
+        esac
+    done
+}
 purge_add_path() {
     local path="$1" label="$2"
     if [ ! -e "${path}" ] && [ ! -L "${path}" ]; then return 1; fi
@@ -654,6 +719,9 @@ if [ "${PURGE}" = "true" ]; then
     if [ "${DB_OWNED}" = "true" ]; then
         purge_add_path "${DB_DATA_DIR}" "SQL data of the bundled ${DB_TYPE} database"
         purge_add_path "${MYSQL_PID_FILE}" "MySQL PID file of this installation"
+        while IFS='|' read -r path label; do
+            [ -n "${path}" ] && purge_add_path "${path}" "${label}"
+        done < <(database_repository_files)
     fi
     for path in "${LOCAL_TOOLCHAINS[@]}"; do
         purge_add_final_path "${path}" "local toolchain"
@@ -688,10 +756,10 @@ if [ "${FORCE}" = "false" ]; then
         printf "%b" "${SCAN_DB}"
     fi
     if [ -n "${SCAN_NGINX}" ]; then
-        echo "Nginx to stop/clean:"
+        echo "Nginx to clean:"
         printf "%b" "${SCAN_NGINX}"
     else
-        echo "Nginx to stop/clean: (none detected)"
+        echo "Nginx to clean: (none detected)"
     fi
     echo ""
     if [ -n "${SCAN_DIRS}" ]; then
@@ -718,6 +786,11 @@ if [ "${FORCE}" = "false" ]; then
             ;;
         *)
             echo "[CANCEL] Uninstallation aborted."
+            # Without --force the first confirmation cannot be answered
+            # without a terminal. A requested --purge that did not run is not
+            # a successful uninstall, whichever confirmation stopped it: an
+            # unattended caller must be able to tell.
+            [ "${PURGE}" = "true" ] && exit 1
             exit 0
             ;;
     esac
@@ -748,7 +821,9 @@ if [ "${PURGE}" = "true" ] && [ "${#PURGE_PATHS[@]}" -gt 0 ]; then
     read -r -p 'Type "purge" to continue (anything else aborts; nothing has been removed yet): ' PURGE_CONFIRM < /dev/tty || PURGE_CONFIRM=""
     if [ "${PURGE_CONFIRM}" != "purge" ]; then
         echo "[CANCEL] Purge was not confirmed. Uninstallation aborted; nothing has been removed."
-        exit 0
+        # A requested --purge that did not run is not a successful uninstall:
+        # an unattended caller must be able to tell.
+        exit 1
     fi
     echo ""
 elif [ "${PURGE}" = "true" ]; then
@@ -825,59 +900,30 @@ fi
 echo ""
 
 # =============================================================================
-# Step 2: Stop nginx (three-level fallback, symmetric to install script)
+# Step 2: nginx keeps running
 # =============================================================================
 echo "=========================================="
-echo " Step 2: Stopping nginx"
+echo " Step 2: Checking nginx"
 echo "=========================================="
 
-NGINX_STOPPED=false
-
-if command -v systemctl >/dev/null 2>&1 && systemctl is-active nginx >/dev/null 2>&1; then
-    echo "  [TRY] systemctl stop nginx..."
-    if run_sudo systemctl stop nginx 2>/dev/null; then
-        NGINX_STOPPED=true
-        echo "  [OK] nginx stopped via systemctl."
-    fi
-fi
-
-if [ "${NGINX_STOPPED}" = "false" ]; then
-    nginx_bin=""
-    if command -v nginx >/dev/null 2>&1; then
-        nginx_bin="nginx"
-    elif [ -x /usr/sbin/nginx ]; then
-        nginx_bin="/usr/sbin/nginx"
-    elif [ -x /sbin/nginx ]; then
-        nginx_bin="/sbin/nginx"
-    fi
-    if [ -n "${nginx_bin}" ]; then
-        echo "  [TRY] ${nginx_bin} -s stop..."
-        run_sudo "${nginx_bin}" -s stop 2>/dev/null && NGINX_STOPPED=true || true
-        sleep 1
-    fi
-fi
-
-if [ "${NGINX_STOPPED}" = "false" ]; then
-    if pgrep -x nginx >/dev/null 2>&1; then
-        echo "  [TRY] pkill nginx..."
-        run_sudo pkill -x nginx 2>/dev/null || true
-        sleep 1
-        if ! pgrep -x nginx >/dev/null 2>&1; then
-            NGINX_STOPPED=true
-            echo "  [OK] nginx killed via pkill."
-        fi
-    fi
-fi
-
-if [ "${NGINX_STOPPED}" = "false" ]; then
-    if ! pgrep -x nginx >/dev/null 2>&1; then
-        echo "  [SKIP] nginx is not running."
-    else
-        echo "  [WARN] Failed to stop nginx. It may be managed by a different init system."
-        echo "         Please stop it manually: sudo systemctl stop nginx  (or: sudo nginx -s stop)"
-    fi
+# nginx is shared with the other sites of the host and is not stopped: the
+# OpenAN entry is removed in Step 3 and a running nginx is reloaded there, so
+# the other sites keep being served. nginx is left as it is when it was not
+# running before the uninstall.
+NGINX_WAS_ACTIVE=false
+if pgrep -x nginx >/dev/null 2>&1; then
+    NGINX_WAS_ACTIVE=true
+    echo "  [OK] nginx is running; it is reloaded once the OpenAN entry is removed."
 else
-    echo "  [OK] nginx stopped."
+    echo "  [SKIP] nginx is not running; it is left as it is."
+fi
+NGINX_BIN=""
+if command -v nginx >/dev/null 2>&1; then
+    NGINX_BIN="nginx"
+elif [ -x /usr/sbin/nginx ]; then
+    NGINX_BIN="/usr/sbin/nginx"
+elif [ -x /sbin/nginx ]; then
+    NGINX_BIN="/sbin/nginx"
 fi
 
 echo ""
@@ -934,6 +980,37 @@ if [ -e "${NGINX_DEFAULT_BACKUP}" ]; then
     fi
 fi
 
+# Reload a running nginx so that it drops the OpenAN entry and keeps serving
+# the other sites of the host. nginx is not stopped here: a host often shares
+# it with other sites, and stopping it took them down until someone restarted
+# nginx by hand. When the remaining configuration is invalid, nginx is left
+# running with what it loaded and the operator is told: it still serves the
+# other sites, and a restart would fail until the configuration is repaired.
+NGINX_OUTCOME="not running before the uninstall; left as it is"
+if [ "${NGINX_WAS_ACTIVE}" = "true" ]; then
+    if [ -n "${NGINX_BIN}" ] && run_sudo "${NGINX_BIN}" -t >/dev/null 2>&1; then
+        NGINX_RELOADED=false
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active nginx >/dev/null 2>&1; then
+            run_sudo systemctl reload nginx >/dev/null 2>&1 && NGINX_RELOADED=true
+        elif pgrep -x nginx >/dev/null 2>&1; then
+            run_sudo "${NGINX_BIN}" -s reload >/dev/null 2>&1 && NGINX_RELOADED=true
+        fi
+        if [ "${NGINX_RELOADED}" = "true" ]; then
+            NGINX_OUTCOME="reloaded; the other sites of this host keep being served"
+            echo "  [OK] nginx reloaded: the OpenAN entry is gone and the other sites of this host are still served."
+        else
+            NGINX_OUTCOME="running with the OpenAN entry until nginx is reloaded"
+            echo "  [WARN] Could not reload nginx; it still serves the removed entry until it is reloaded."
+            echo "         Reload it manually: sudo nginx -t && sudo systemctl reload nginx"
+        fi
+    else
+        NGINX_OUTCOME="running; the remaining nginx configuration is invalid and nginx was not reloaded"
+        echo "  [WARN] The nginx configuration that remains does not pass validation; nginx was not reloaded and keeps its loaded configuration."
+        if [ -n "${NGINX_BIN}" ]; then run_sudo "${NGINX_BIN}" -t 2>&1 | sed 's/^/         /'; fi
+        echo "         nginx still serves the other sites of this host, but it will not start again until the configuration is repaired."
+    fi
+fi
+
 # Remove local nginx config copy
 if [ -f "${NGINX_CONF_LOCAL}" ]; then
     echo "  [DEL] ${NGINX_CONF_LOCAL}"
@@ -972,6 +1049,22 @@ if [ "${PURGE}" = "true" ]; then
         fi
         purge_remove_path "${MYSQL_PID_FILE}" "MySQL PID file of this installation"
         remove_database_packages
+        while IFS='|' read -r path label; do
+            [ -n "${path}" ] && purge_remove_path "${path}" "${label}"
+        done < <(database_repository_files)
+        # With the packages gone, their directories are empty leftovers. They
+        # are removed only when no package of this database family is left.
+        if command -v dpkg >/dev/null 2>&1 && [ -z "$(dpkg -l 2>/dev/null | awk -v f="${DB_TYPE}" '$1 ~ /^(ii|rc)/ && index($2, (f == "postgresql" ? "postgresql" : "mysql")) == 1 {print $2}')" ]; then
+            if [ "${DB_TYPE}" = "postgresql" ]; then
+                for path in /etc/postgresql /var/lib/postgresql /var/log/postgresql; do
+                    purge_remove_path "${path}" "directory of the removed PostgreSQL packages"
+                done
+            else
+                for path in /etc/mysql /var/log/mysql; do
+                    purge_remove_path "${path}" "directory of the removed MySQL packages"
+                done
+            fi
+        fi
     fi
     echo ""
 fi
@@ -1048,7 +1141,7 @@ if [ "${PURGE}" = "true" ]; then
 else
     echo "   - systemd units disabled and stopped"
 fi
-echo "   - nginx process"
+echo "   - the OpenAN entry of nginx (${NGINX_OUTCOME})"
 echo "   - nginx config: ${NGINX_CONF_DEST}"
 echo "   - static web entry: ${NGINX_WEBROOT}/"
 echo "   - local nginx config: ${NGINX_CONF_LOCAL}"

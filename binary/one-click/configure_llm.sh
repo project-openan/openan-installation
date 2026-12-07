@@ -503,6 +503,37 @@ if (written.get("model"), written.get("url"), written.get("api_key_env")) != (mo
 atomic_write(runtime_path, "\n".join(output))
 atomic_write(models_path, content)
 
+# The bundled sample agents (--sample) do not read models.yaml: their host-side
+# model calls take A2AT_LLM_* from the service's own .env file (README, "Host
+# Agent Runtime"). Keep that file in step with the chat model, so that the
+# examples can run after this configuration; other keys in the file stay.
+dotenv_path = models_path.parents[2] / ".env"
+if dotenv_path.parent.name.startswith("orchestration-center"):
+    base_url = url[: -len("/chat/completions")] if url.endswith("/chat/completions") else url
+    entries = {"A2AT_LLM_PROVIDER": "openai", "A2AT_LLM_MODEL": model,
+               "A2AT_LLM_API_KEY": api_key, "A2AT_LLM_BASE_URL": base_url}
+    # A .env line is KEY=VALUE: a value with whitespace, '#', a quote or a
+    # backslash would not read back as written.
+    if any(not v or not v.isascii() or re.search(r"""[#"'\s\\]""", v) for v in entries.values()):
+        print(f"  [WARN] {dotenv_path} not updated: a value cannot be written as a .env line;"
+              " the sample agents (--sample) keep their current A2AT_LLM_* settings.")
+    else:
+        existing = dotenv_path.read_text(encoding="utf-8").split("\n") if dotenv_path.is_file() else []
+        output, seen = [], set()
+        for line in existing:
+            name = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else None
+            if name in entries:
+                if name in seen:
+                    continue
+                seen.add(name)
+                line = f"{name}={entries[name]}"
+            output.append(line)
+        if output and output[-1].strip():
+            output.append("")
+        output += [f"{name}={value}" for name, value in entries.items() if name not in seen]
+        atomic_write(dotenv_path, "\n".join(output))
+        print(f"  A2AT_LLM_*   = the same model and key, in {dotenv_path} (for the sample agents, --sample)")
+
 # Report what was written for verification
 display = (api_key[:4] + "..." + api_key[-4:]) if len(api_key) > 8 else "***"
 print(f"  chat.model    = {model}")

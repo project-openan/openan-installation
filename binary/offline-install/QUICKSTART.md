@@ -110,7 +110,7 @@ dist/
 └── SHA256SUMS
 ```
 
-Each service tarball is self-contained for that service. The portal dist is packed whenever orchestration-center is packed; it is the default web entry, and a bundle without it only supports the workflow-designer frontend. Internal-database installation additionally requires the selected DB artifact; no component downloads a substitute during installation.
+Each service tarball is self-contained for that service. The portal dist is packed whenever orchestration-center is packed; it is optional media for an installation that sets `FRONTEND_TYPE=portal`, and the default web entry is the workflow-designer frontend, which needs no portal media. Internal-database installation additionally requires the selected DB artifact; no component downloads a substitute during installation.
 
 > For prerequisites, the full list of flags, and details on what the script does, see [build/QUICKSTART.md](../build/QUICKSTART.md).
 
@@ -163,7 +163,7 @@ Or specify installation targets:
 | `--orc` | Install only orchestration-center |
 | (neither specified) | Auto-detect: search for tarballs and install what's found |
 | `--config <path>` | Read literal deployment configuration (default: `./config.env`) |
-| `--sample` | Start agents examples server (port 8080, off by default) |
+| `--sample` | Start the bundled sample agents (off by default; see the note below on what `--sample` needs) |
 | `--reg-version <tag>` | Refuse registry-center media of another version (comparison only, never a download) |
 | `--orc-version <tag>` | Refuse orchestration-center media of another version (comparison only) |
 | `-h` / `--help` | Show help and exit |
@@ -219,10 +219,10 @@ The database media is official or self-built binary material that runs against t
 
 | Media | Minimum glibc | Required shared libraries | Check |
 |---|---|---|---|
-| MySQL 8.4 minimal (`openan-db-mysql8.4-*-linux-minimal.tar.xz`) | **2.17** (the official glibc2.17 variant, the widest compatibility) | libaio, numa, ncurses as required by the official binaries | `ldd` over `mysqld`/`mysql`/`mysqladmin`; glibc parsed from `ldd --version`; `xz` must be present to unpack |
+| MySQL 8.4 minimal (`openan-db-mysql8.4-*-linux-minimal.tar.xz`) | **2.17** (the official glibc2.17 variant, the widest compatibility) | `libaio.so.1` and `libnuma.so.1` for `mysqld`; `libncurses.so.5` and `libtinfo.so.5` for the `mysql` client | `ldd` over `mysqld`/`mysql`/`mysqladmin`; glibc parsed from `ldd --version`; `xz` must be present to unpack |
 | PostgreSQL 15 (`openan-db-postgresql15-*-linux.tar.gz`) | the **per-architecture floor recorded in `.openan-glibc-baseline`** inside the package (the highest GLIBC symbol the build references; `pack.sh` prints it) | readline, zlib and OpenSSL runtime libraries | `ldd` over `postgres`/`initdb`/`pg_ctl`/`psql`; the baseline file must be present and the host glibc at or above it |
 
-Provision anything missing from the OS installation media. A checksum mismatch, missing checksum file, unsupported architecture, inadequate glibc, or missing required shared library means the media is incomplete or unusable for this host — never a reason to download a substitute.
+Provision anything missing from the OS installation media. The official MySQL 8.4.0 binaries link ncurses 5: a host that has only ncurses 6 is refused with `libncurses.so.5 => not found` and `libtinfo.so.5 => not found`. Debian 12 is such a host until `libncurses5` and `libtinfo5` are installed. A checksum mismatch, missing checksum file, unsupported architecture, inadequate glibc, or missing required shared library means the media is incomplete or unusable for this host — never a reason to download a substitute.
 
 Each selected service probes its own database with its venv and business credentials before startup. Registry `/health` and independent RC schema acceptance are awaited before OC starts; OC then performs its own post-start schema acceptance. Each probe reads only `information_schema` in the effective PostgreSQL schema or MySQL database and checks the pinned migration sentinels, retrying until the startup timeout. Missing objects fail installation. These checks do not claim full business readiness, and the probes perform no DDL/DML or seeding. Service ports fail closed when occupied (including when no listener-discovery tool is available); only positively identified residual OpenAN sample processes may be cleaned, and database processes are never port-killed.
 
@@ -253,7 +253,7 @@ Run on the **offline machine** to install from tarballs.
 5. Checks the pre-installed prerequisites (Python, Node.js/npm and nginx for `--orc`)
 6. Resolves the selected database: external, or the bundled media with checksum, glibc and shared-library prechecks, initialization and start under `.openan/`
 7. Installs registry-center: existing venv kept, dependencies from local wheels, TLS material, model file, signing bundle, credentials, direct configuration rendering, bounded `--non-interactive` validation and the independent signer/authentication checks
-8. Installs orchestration-center the same way, then deploys the web entry: the verified portal dist, or the workflow-designer build from the npm cache when that is selected or the fallback applies
+8. Installs orchestration-center the same way, then deploys the web entry: the workflow-designer build from the npm cache, or the verified portal dist when `FRONTEND_TYPE=portal` is configured
 9. Renders the OC registry URL, the private `openan-runtime.env` (0600) and the managed database/TLS/account keys
 10. Configures nginx (public listener, backend routes with the proxy_ssl matrix, static web entry)
 11. Starts RC, waits for `/health`, the published JWKS and independent RC schema acceptance, then starts OC and requires OC schema acceptance before reporting success
@@ -351,8 +351,15 @@ Enter registry center URL [configured AGENT_REGISTRY_URL, or https://127.0.0.1:5
 Start sample agents server? [y/N]:
 ```
 
-**Default**: `N`. Only prompted if `--sample` flag was not passed. Sample agents provide demo agents for testing on port 8080 (demonstration only).
+**Default**: `N`. Only prompted if `--sample` flag was not passed. Sample agents provide demo agents for testing (demonstration only; see the note below).
 
+> **What `--sample` needs.** The examples server starts one service per bundled sample agent and registers their cards in registry-center with the integration token. It needs three things, and `install.sh` reports the examples as running only once their services listen (otherwise it prints the last lines of `orchestration-center-*/log/agents-server.log`):
+>
+> - **A chat model.** The sample agents take their model settings from the `.env` file of the orchestration-center directory (`A2AT_LLM_PROVIDER`, `A2AT_LLM_MODEL`, `A2AT_LLM_API_KEY`, `A2AT_LLM_BASE_URL`), not from `models.yaml`. `configure_llm.sh` writes these four values from the same model and key, so the examples can only start after the chat model is configured. Without a model an executor fails to initialize and the examples server stops.
+> - **The TLS certificate of orchestration-center.** The sample agents serve HTTPS with the backend's own certificate, so `--sample` turns `ORCH_ENABLE_HTTPS` on for the orchestration-center backend (the public entry and registry-center are unchanged).
+> - **A chat model configured before the services start.** On a terminal, configure the model when `install.sh` asks for it: the examples start at the end of that run. Unattended, the model configuration is skipped, so the examples do not start during the first run: run `./configure_llm.sh` and then `./install.sh --sample` again (a reinstall over the kept data), which starts them.
+>
+> The addresses of the examples are those of the sample agent cards under `orchestration-center*/samples/agentcard`. The examples are demonstration material: do not use them in production.
 ---
 
 ## Service Ports and URLs
@@ -364,7 +371,7 @@ After deployment, services are accessible at the following addresses. `<entry>` 
 | registry-center | `http(s)://127.0.0.1:5000` (scheme per `REGISTRY_ENABLE_HTTPS`) | `<entry>/registry/`; portal mode also `<entry>/api/registry/` and `<entry>/api/registry-center/` |
 | orchestration-center backend | `http(s)://127.0.0.1:5001` (scheme per `ORCH_ENABLE_HTTPS`) | `<entry>/api/orchestrate/` and `<entry>/api/v1/orchestrate/` (forwarded unchanged, Bearer only); portal mode also `<entry>/rest/v1/orchestrate/` |
 | Web entry (portal or workflow-designer) | — | `<entry>/` |
-| agents example server | `http://127.0.0.1:8080` | — |
+| agents example server | addresses from the sample agent cards | — |
 | Nginx public entry | — | `<entry>` (`PUBLIC_BIND:PUBLIC_PORT`) |
 
 > **VPS remote access**: When deployed on a VPS, the summary auto-detects the VPS network IP (via `hostname -I`) and displays remote access URLs.
@@ -383,19 +390,21 @@ After deployment, services are accessible at the following addresses. `<entry>` 
 
 | Value | Web entry | Material |
 |---|---|---|
-| `portal` (default) | openan-portal release | `openan-portal-dist-<version>.tar.gz` in `dist/` or beside `install.sh`, SHA256-verified; the workflow-designer build is skipped |
-| `workflow-designer` | workflow-designer built from the bundled npm cache | `npm install --offline` + `npm run build` |
+| `workflow-designer` (default) | workflow-designer built from the bundled npm cache | `npm install --offline` + `npm run build` |
+| `portal` | openan-portal release | `openan-portal-dist-<version>.tar.gz` in `dist/` or beside `install.sh`, SHA256-verified; the workflow-designer build is skipped |
+
+The portal is opt-in: set `FRONTEND_TYPE=portal` in `config.env` and include the portal dist in the bundle to deploy it.
 
 **Fallback rule (deployment contract L189):**
 
 | `FRONTEND_TYPE` | Portal dist in the bundle | Result |
 |---|---|---|
-| not configured (built-in default) | absent | **falls back to workflow-designer with a warning** |
-| not configured | present but fails verification, carries no checksum or is not a usable dist | installation refused (incomplete or corrupt media is an error, not a missing release) |
 | `portal` set explicitly | absent, fails verification or unusable | **installation refused** |
-| `workflow-designer` | — | workflow-designer, the portal media is not consumed |
+| `portal` without a `config.env` entry (not produced by the built-in default) | absent | **falls back to workflow-designer with a warning** |
+| `portal` without a `config.env` entry | present but fails verification, carries no checksum or is not a usable dist | installation refused (incomplete or corrupt media is an error, not a missing release) |
+| `workflow-designer` (default) | — | workflow-designer, the portal media is not consumed |
 
-Set `FRONTEND_TYPE=workflow-designer` in `config.env` to make the fallback explicit. A registry-only installation has no web entry. The webroot holds exactly one frontend: each run replaces `/var/www/openan/` completely.
+A registry-only installation has no web entry. The webroot holds exactly one frontend: each run replaces `/var/www/openan/` completely.
 
 **Portal routes the entry forwards (portal mode):**
 
@@ -445,7 +454,7 @@ Then open the portal, choose **Registry Center** and reload that page: the Agent
 **Demonstration** — the built-in defaults, for a lab or an evaluation only:
 
 - Self-signed HTTPS entry on port 443, a bundled PostgreSQL or MySQL database under `.openan/` (created and run as the installing user, without root), a locally generated signing bundle and self-signed backend material when backend HTTPS is enabled. All of it is development material.
-- Missing secrets are generated and persisted to `config.env`. `--sample` starts the sample agents server on port 8080; it carries demo agents and must not be exposed.
+- Missing secrets are generated and persisted to `config.env`. `--sample` starts the sample agents server; it carries demo agents and must not be exposed.
 - To evaluate quickly: transfer the bundle, run `./install.sh` (add `--sample` for the demo agents).
 
 **Production** — provide `config.env` and review every ★ item in `config.env.example`:
@@ -472,6 +481,9 @@ The installer generates self-signed certificates automatically. For production u
 | nginx proxy bundles | `/etc/nginx/pki/registry/`, `/etc/nginx/pki/orch/` | nginx → backend TLS verification and client certificates |
 
 The preferred way to supply every bundle is `config.env` (`PUBLIC_TLS_DIR`, `REGISTRY_TLS_DIR`, `ORCH_TLS_DIR`, `REGISTRY_SIGN_DIR`, `*_PROXY_TLS_DIR`, `REGISTRY_CLIENT_TLS_DIR`) and to re-run `./install.sh`: it validates the required DNS/IP SANs at install time and restarts the services. Replacing the **Nginx certificate** removes the browser security warning and is what most deployments need. Signing rotation is a separate two-part procedure — new material, restart, distribute the public key, verify the JWKS — with its own section, [Signing Key Rotation](#signing-key-rotation); the service directory names here are versioned, so do not follow the one-click guide's paths.
+
+**Key length:** registry-center and orchestration-center accept RSA keys of at least 3072 bits or ECDSA keys of at least 256 bits for their backend certificate and for the trusted CA certificate (`trust.cer`). They refuse to start with shorter keys, so `install.sh` rejects such a bundle when it is supplied. The certificate of the public nginx entry has no such limit.
+
 
 > If your CA's root certificate is not already trusted on the offline machine, import it into the system trust store first (e.g., `sudo cp ca-root.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust` on RHEL/CentOS, or `/usr/local/share/ca-certificates/` + `update-ca-certificates` on Debian/Ubuntu).
 
@@ -597,6 +609,8 @@ sudo nginx -s stop
 
 Run exactly one registry-center and one orchestration-center per set of databases. OC sessions and RC health-event SSE listeners, event wake-ups and the scheduler live in process memory; the shared SQL database does not coordinate between instances (deployment contract L134/L191). Do not start a second instance against the same databases — in particular do not unpack a second copy of the bundle and point it at the same `.openan/` data or external databases — and do not put the backend ports behind a load balancer. The installer binds both services to `127.0.0.1` behind the single nginx entry and refuses an occupied service port instead of replacing its listener. A restart invalidates OC sessions and reconnects SSE streams; users log in again.
 
+**One installation per host.** The service units, the nginx entry configuration and the web root have fixed names, so a host holds exactly one binary installation, in one directory. To install the two services one after the other, run `install.sh` twice in that same directory (for example first with `--reg`, then with `--orc`); it keeps one `config.env` and one database that way. A second installation directory on the same host would create its own `config.env` with other passwords, cannot connect to the database of the first, and stopping one installation's services stops the other's as well.
+
 ---
 
 ## Reinstalling over Kept Data
@@ -609,6 +623,8 @@ A default uninstall leaves `etc/`, `data/` and `log/` in each service directory 
 - The bundled database in `.openan/db/data/` is reused: initialization is fresh-only, each selected service's database/user is ensured without password rotation.
 - `python -m agent_registry.init --non-interactive` is re-run as a bounded validation; it is not an absolutely read-only or complete precheck.
 - The media must carry the version of the retained tree: this installer deploys, it does not upgrade.
+
+**When an installation fails, the bundled database it created does not stay behind.** If a failed run started the bundled database, `install.sh` stops it again before it exits, together with the service units it enabled. A data directory the failed run created is removed; a database whose data existed before the run (a reinstall over kept data) is stopped and its data kept, as a default uninstall keeps it. An external database is never touched. The service directories, the nginx entry and the web root stay: correct the cause and run `./install.sh` again in the same directory, which restores the release around them.
 
 **The reinstall signal is the install marker plus the original `config.env`.** `install.sh` announces a retained-data reinstall (`[REINSTALL] …`) when it finds `<service>/etc/conf/.openan-installed`, and the summary reports `reinstall over kept data=true`. Keep the `config.env` of the original installation: the secrets generated at first install were written there and must match the retained SQL accounts, the orchestration-center admin and the signing keys. If the marker is found but `config.env` is missing, every secret would be generated anew and could not match the retained data — the installer says so in Step 2, right after the service directories have been determined and before the database or any service is touched: without a TTY it stops (and removes the `config.env` it had just generated), on a TTY it warns and lets you enter the original secrets at the prompts.
 
@@ -655,7 +671,7 @@ This installer deploys; it does not upgrade. Version changes of RC, OC or the po
 | Configuration | `config.env`, `integration_credentials.conf`, `<service>/etc/conf/` (`openan-runtime.env`, `openan-nginx.conf`, `server.conf`), `etc/config/models.yaml` | kept | **deleted** |
 | Service data and logs | `<service>/data/`, `<service>/log/` | kept | **deleted** |
 | Source tree and venv | everything directly inside `<service>/` except `etc/`, `data/`, `log/` | **deleted** (whitelist-retaining removal, the directory itself stays) | deleted (the whole directory) |
-| nginx entry | `/etc/nginx/conf.d/openan.conf`, `/var/www/openan/`; nginx stopped | **deleted** | deleted |
+| nginx entry | `/etc/nginx/conf.d/openan.conf`, `/var/www/openan/`; a running nginx is reloaded, not stopped | **deleted** | deleted |
 | nginx default site | `/etc/nginx/sites-available/default.openan-bak` | **restored** to `sites-enabled/default` | restored |
 | systemd units | `openan-*.service` | stopped and disabled (files kept) | **deleted** |
 | Offline media | tarballs, `.sha256` sidecars, `SHA256SUMS`, `install.sh`, `configure_llm.sh` | kept | kept (transfer media is yours to remove) |
@@ -669,8 +685,8 @@ All matching service directories are handled, versioned (`registry-center-<versi
 |------|--------|-------------|
 | 1 | Stop OpenAN | Units disabled and stopped; processes found by port (5000/5001/8080/8899-8907/26335/26336) are killed only when their command line matches an OpenAN pattern. `--purge`: unit files deleted |
 | 1.5 | Stop the bundled database | `pg_ctl stop` for PostgreSQL, `SIGTERM` for MySQL, each verified against the recorded PID and the installation's data directory; never `SIGKILL`, never the port sweep |
-| 2 | Stop nginx | Three-level fallback: `systemctl stop` → `nginx -s stop` → `pkill nginx` |
-| 3 | Remove the nginx entry | `openan.conf`, `/var/www/openan/`; the default site backup is restored. `--purge`: `/etc/nginx/ssl/` files and `/etc/nginx/pki/{registry,orch}` |
+| 2 | nginx | nginx is **not stopped**: it is shared with the other sites of the host. A running nginx is reloaded in Step 3 |
+| 3 | Remove the nginx entry | `openan.conf`, `/var/www/openan/`; the default site backup is restored. Then the remaining configuration is validated with `nginx -t` and a running nginx is reloaded, so the other sites keep being served. If the remaining configuration is invalid, nginx is left running with what it loaded and the uninstall says so. `--purge`: `/etc/nginx/ssl/` files and `/etc/nginx/pki/{registry,orch}` |
 | 3.5 | `--purge`: database | `.openan/` is deleted **only after the database has stopped** |
 | 4 | Service directories | Default: `find <service> -mindepth 1 -maxdepth 1 ! -name etc ! -name data ! -name log -exec rm -rf {} +`. `--purge`: the whole directory |
 | 5 | `--purge`: configuration | `config.env`, the credential file, the installation record |
@@ -694,7 +710,7 @@ WARNING: SQL data, PKI, configuration, data/ and log/ cannot be recovered
 Type "purge" to continue (anything else aborts; nothing has been removed yet):
 ```
 
-Both confirmations happen before anything is removed. `--force` never skips the second one: an unattended run cannot purge. What to back up first and how data moves between bundled and external SQL: see [Migration and Backup Notes](#migration-and-backup-notes).
+Both confirmations happen before anything is removed. `--force` never skips the second one: an unattended run cannot purge. When `--purge` was requested but not confirmed, `uninstall.sh` exits with status 1 and nothing has been removed, whichever confirmation stopped it: an unattended `./uninstall.sh --purge` without `--force` stops at the first one and also exits with status 1. Without `--purge`, a declined first confirmation exits with status 0. What to back up first and how data moves between bundled and external SQL: see [Migration and Backup Notes](#migration-and-backup-notes).
 
 ---
 

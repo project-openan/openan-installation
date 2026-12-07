@@ -30,10 +30,10 @@
 # matrix come from the same file (deployment contract L79-88). No TLS switch
 # disables Token identity or the orchestration-center account.
 #
-# The web entry is the openan-portal release (FRONTEND_TYPE=portal, SHA256
-# pinned per tag) served from /var/www/openan by nginx, or the
-# workflow-designer build when that is selected or the portal release cannot
-# be fetched (deployment contract L20, L189). nginx routes /api/orchestrate,
+# The web entry is the workflow-designer build by default, or the
+# openan-portal release when FRONTEND_TYPE=portal is configured (SHA256
+# pinned per tag), served from /var/www/openan by nginx (deployment
+# contract L20, L189). nginx routes /api/orchestrate,
 # /api/registry, /rest/v1/orchestrate and /registry to the backends.
 #
 # Lifecycle: this script deploys, it does not upgrade. Re-running it over an
@@ -89,8 +89,9 @@ Options:
   --orc-version <tag>  orchestration-center source tag (default: latest
                        published release; also selects orchestration-center)
   --portal-version <tag>
-                         openan-portal release tag (default: v1.0.0); the
-                         release must have a SHA256 pin in this script
+                         openan-portal release tag (default: v1.0.0); only used with
+                         FRONTEND_TYPE=portal in config.env; the release
+                         must have a SHA256 pin in this script
   -h, --help           Show this help message and exit
 
 Version overrides (precedence: flag > config.env > built-in default):
@@ -221,7 +222,7 @@ declare -A CONFIG_DEFAULTS=(
     [PUBLIC_PORT]="443"
     [PUBLIC_ENABLE_HTTPS]="true"
     [PUBLIC_TLS_DIR]=""
-    [FRONTEND_TYPE]="portal"
+    [FRONTEND_TYPE]="workflow-designer"
     [DATABASE_TYPE]="postgresql"
     [DATABASE_INTERNAL]="true"
     [DB_HOST]=""
@@ -416,7 +417,7 @@ PUBLIC_BIND="${CONFIG_VALUES[PUBLIC_BIND]}"
 PUBLIC_PORT="${CONFIG_VALUES[PUBLIC_PORT]}"
 PUBLIC_ENABLE_HTTPS="${CONFIG_VALUES[PUBLIC_ENABLE_HTTPS]}"
 # Registry-only has no OC backend/portal route. Reject only an explicitly
-# configured portal choice; the built-in placeholder falls back to designer.
+# configured portal choice; the default (workflow-designer) needs no change.
 if [ "${INSTALL_REGISTRY}" = "true" ] && [ "${INSTALL_ORCHESTRATION}" = "false" ]; then
     if [ "${CONFIG_ORIGINS[FRONTEND_TYPE]:-}" = "config" ] && [ "${CONFIG_VALUES[FRONTEND_TYPE]}" = "portal" ]; then
         echo "[ERROR] FRONTEND_TYPE=portal is unavailable for registry-only installation." >&2
@@ -527,6 +528,39 @@ fi
 # the booleans (configure.py:218-220) and "verify_client requires HTTPS"
 # (configure.py:254-256). Keys of a component that is not installed are not
 # consumed and therefore not checked.
+# --- Sample Agents Interactive Prompt ---
+# Asked here, before any TLS material is generated: a "yes" then takes the
+# same path as --sample below, which turns on the HTTPS of the
+# orchestration-center backend that the sample agents need. Asked in Step 7
+# it came after that material was generated, and the agents then failed with
+# "declares HTTPS but TLS certificate/key is missing". The chat model is
+# still configured later in this run, before the services start.
+if [ "${INSTALL_ORCHESTRATION}" = "true" ] && [ "${START_SAMPLE}" = "false" ] && [ "${NON_INTERACTIVE}" = "false" ]; then
+    echo ""
+    echo "[INPUT] Sample agents server provides demo agents for testing (the addresses are those of the sample agent cards)."
+    read -r -p "        Start sample agents server? [y/N]: " START_SAMPLE_INPUT < /dev/tty || START_SAMPLE_INPUT=""
+    case "${START_SAMPLE_INPUT}" in
+        [yY]|[yY][eE][sS])
+            START_SAMPLE=true
+            echo "  [OK] Sample agents server will be started."
+            ;;
+        *)
+            echo "  [SKIP] Sample agents server will not be started."
+            ;;
+    esac
+fi
+
+# The sample agents (--sample, or the prompt above) serve HTTPS with the
+# certificate of orchestration-center and cannot start without it: their
+# cards declare https URLs and host_agent/service.py takes the key pair from
+# etc/ssl. --sample therefore turns the HTTPS of the orchestration-center
+# backend on. The public entry and registry-center are unchanged.
+if [ "${START_SAMPLE}" = "true" ] && [ "${CONFIG_VALUES[ORCH_ENABLE_HTTPS]}" != "true" ]; then
+    CONFIG_VALUES[ORCH_ENABLE_HTTPS]="true"
+    echo "[INFO] The sample agents need the TLS certificate of orchestration-center;"
+    echo "       ORCH_ENABLE_HTTPS is turned on for the orchestration-center backend."
+fi
+
 validate_tls_config() {
     local key role host
     local -a roles=()
@@ -1185,7 +1219,9 @@ if action == "generate":
         "# (python -m agent_registry.integration.token_digest). Never store a plaintext token here.\n"
         "credential.orchestration.identity=orchestration-service\n"
         f"credential.orchestration.token_hash={digest}\n"
-        "credential.orchestration.role=partner_service\n"
+        "# role vendor_agent: since v1.0.1 registry-center lets only vendor_agent and nms_oss\n"
+        "# register agent cards on its main port; partner_service and analytics_tool are read-only there.\n"
+        "credential.orchestration.role=vendor_agent\n"
         "credential.orchestration.enabled=true\n"
     )
     try:
@@ -1213,16 +1249,28 @@ def same_digest(value):
         return False
 
 
-valid = any(
-    same_digest(value)
+matching_roles = {
+    credentials.get(name[:-len("token_hash")] + "role")
+    for name, value in credentials.items() if name.endswith(".token_hash")
+    and same_digest(value)
     and credentials.get(name[:-len("token_hash")] + "enabled", "true").lower() != "false"
     and credentials.get(name[:-len("token_hash")] + "identity")
-    and credentials.get(name[:-len("token_hash")] + "role") in ROLES
-    for name, value in credentials.items() if name.endswith(".token_hash")
-)
+}
+valid = any(role in ROLES for role in matching_roles)
 if not valid:
     print("REGISTRY_ACCESS_TOKEN has no enabled matching identity in credential file", file=sys.stderr)
     raise SystemExit(1)
+# orchestration-center registers, updates and removes agent cards on the main
+# port of registry-center. Since registry-center v1.0.1 (agent_registry/
+# main_auth.py) only vendor_agent and nms_oss may do so; every other role is
+# answered with 403 and no agent can be registered. The file is the operator's,
+# so this is a warning, not a refusal.
+CARD_WRITE_ROLES = {"vendor_agent", "nms_oss"}
+if matching_roles and not matching_roles & CARD_WRITE_ROLES:
+    print(f"[WARN] The identity matching REGISTRY_ACCESS_TOKEN has role(s) {', '.join(sorted(r or 'none' for r in matching_roles))}."
+          " registry-center v1.0.1 and later refuse agent card registration from that role (403),"
+          " so orchestration-center cannot register agents. Use role vendor_agent (own cards) or nms_oss.",
+          file=sys.stderr)
 print("  [OK] REGISTRY_ACCESS_TOKEN matches an enabled identity in the credential file.")
 PY
 }
@@ -1723,6 +1771,35 @@ certificate_san_require() {
     echo "  [OK] ${label} SAN: ${list}"
 }
 
+# certificate_key_require <label> <certificate> — registry-center and
+# orchestration-center refuse to start with an RSA key shorter than 3072 bits
+# or an elliptic curve key shorter than 256 bits (common/cert/
+# cert_validater.py). An operator bundle is checked against that rule here,
+# when it is accepted, with a message that names the requirement; otherwise
+# the installation stops later at the service's own validation.
+certificate_key_require() {
+    local label="$1" certificate="$2" text algorithm bits minimum kind
+    text="$(openssl x509 -in "${certificate}" -noout -text 2>/dev/null)" || text=""
+    algorithm="$(printf '%s\n' "${text}" | sed -nE 's/^ *Public Key Algorithm: *//p' | head -n 1)"
+    bits="$(printf '%s\n' "${text}" | sed -nE 's/^ *Public-Key: *\(([0-9]+) bit\).*/\1/p' | head -n 1)"
+    case "${algorithm}" in
+        rsaEncryption) minimum=3072; kind="RSA" ;;
+        id-ecPublicKey) minimum=256; kind="elliptic curve" ;;
+        *)
+            echo "[ERROR] ${label} uses a key algorithm the services do not accept (${algorithm:-unknown}): ${certificate}" >&2
+            echo "        registry-center and orchestration-center accept RSA and ECDSA keys." >&2
+            exit 1
+            ;;
+    esac
+    if [ -z "${bits}" ] || [ "${bits}" -lt "${minimum}" ]; then
+        echo "[ERROR] ${label} has a ${kind} key of ${bits:-an unknown} bits: ${certificate}" >&2
+        echo "        registry-center and orchestration-center require ${kind} keys of at least ${minimum} bits." >&2
+        echo "        Have the certificate re-issued with a longer key; a 2048-bit RSA key is not sufficient." >&2
+        exit 1
+    fi
+    echo "  [OK] ${label} key: ${kind} ${bits} bits"
+}
+
 # tls_material <directory> <label> <name>... — configure.py material(): every
 # named file must exist in the directory.
 tls_material() {
@@ -1941,6 +2018,8 @@ prepare_tls_bundle() {
         if [ "${verify}" = "true" ]; then names+=(probe-client.cer probe-client.key); fi
         tls_material "${source_dir}" "${role} TLS/probe" "${names[@]}"
         certificate_san_require "${dns_name} server certificate" "${source_dir}/server.cer" "${required[@]}"
+        certificate_key_require "${dns_name} server certificate" "${source_dir}/server.cer"
+        certificate_key_require "${dns_name} trusted CA certificate" "${source_dir}/trust.cer"
         # Nothing is written before the bundle passed its checks.
         mkdir -p "${ssl_dir}"
         chmod 700 "${ssl_dir}"
@@ -2055,6 +2134,15 @@ prepare_registry_client_bundle() {
             tls_material "${source_dir}" "Registry client mTLS" client.cer client_key.pem
             install_private_file "${source_dir}/client.cer" "${client_dir}/client.cer"
             install_private_file "${source_dir}/client_key.pem" "${client_dir}/client_key.pem"
+            # An encrypted client key needs its password, both for the check the
+            # installer makes before orchestration-center starts and for the
+            # service itself (REGISTRY_CLIENT_KEY_PASSWORD). The bundle carries it
+            # in cert_pwd; an unencrypted key has no such file.
+            if [ -f "${source_dir}/cert_pwd" ]; then
+                ORCH_PRIVATE[REGISTRY_CLIENT_KEY_PASSWORD]="$(tr -d '\r\n' < "${source_dir}/cert_pwd")"
+            else
+                unset 'ORCH_PRIVATE[REGISTRY_CLIENT_KEY_PASSWORD]'
+            fi
         fi
         REGISTRY_CLIENT_TLS_SOURCE="operator bundle ${source_dir}"
     elif [ "${INSTALL_REGISTRY}" = "true" ] && [ "${REGISTRY_TLS_SOURCE}" = "self-signed" ]; then
@@ -2660,14 +2748,16 @@ verify_portal_dist() {
 # resolve_portal_media — decide the web entry and obtain the portal release
 # (design sections 1.8 and 3.1). The release is downloaded once into
 # <WORK_DIR>/vendor/portal/ and verified against the pin table on every use.
-#   FRONTEND_TYPE=portal configured: a release that cannot be fetched, fails
-#     verification or has an unexpected layout refuses the installation.
-#   FRONTEND_TYPE not configured (built-in portal): a release that cannot be
-#     fetched degrades to workflow-designer with a warning (deployment contract
-#     L189). Bytes that were downloaded but fail their pin still refuse: that
-#     is corruption or tampering, not a release without portal. A cached
-#     archive that no longer matches its pin is discarded and fetched again,
-#     so a damaged cache alone is never installed and never decides alone.
+#   FRONTEND_TYPE=portal: a release that fails verification or has an
+#     unexpected layout refuses the installation.
+#   FRONTEND_TYPE=portal not set in config.env (the built-in default is
+#     workflow-designer, so this is not reached by default): a release that
+#     cannot be fetched degrades to workflow-designer with a warning
+#     (deployment contract L189). Bytes that were downloaded but fail their
+#     pin still refuse: that is corruption or tampering, not a release
+#     without portal. A cached archive that no longer matches its pin is
+#     discarded and fetched again, so a damaged cache alone is never
+#     installed and never decides alone.
 #   A tag without a SHA256 pin always refuses (fail-closed, review fix 10).
 # Sets FRONTEND_TYPE_EFFECTIVE and, for the portal, PORTAL_DIST_DIR (temporary
 # unpack directory) and PORTAL_DIST_ROOT (payload directory inside it).
@@ -2835,6 +2925,20 @@ merge_release_tree() {
     return 0
 }
 
+# fetch <curl arguments> — a download with retries. One failed attempt used to
+# end the installation: on a slow or unstable link a transfer is often cut once
+# (a reset connection, a timeout, an interrupted HTTP/2 stream) and succeeds on
+# the next try. The portal release download below uses the same settings.
+CURL_RETRY_FLAGS="--retry 3 --retry-delay 2 --retry-max-time 60 --connect-timeout 30"
+if curl --help all 2>/dev/null | grep -q -- '--retry-all-errors'; then
+    # curl 7.71 and newer: also retry transfers that were interrupted (curl
+    # error 18), which the plain --retry does not cover.
+    CURL_RETRY_FLAGS="${CURL_RETRY_FLAGS} --retry-all-errors"
+fi
+fetch() {
+    curl -fsSL ${CURL_RETRY_FLAGS} "$@"
+}
+
 # fetch_release_tree <label> <service_root> <version> <url> — fresh
 # installation: a clean directory receives the release.
 fetch_release_tree() {
@@ -2842,7 +2946,7 @@ fetch_release_tree() {
     rm -rf "${service_root}"
     echo "[DOWNLOAD] ${label} release ${version}..."
     tmp_tar="$(mktemp "/tmp/${label}-XXXXXX.tar.gz")"
-    if ! curl -fsSL "${url}" -o "${tmp_tar}"; then
+    if ! fetch "${url}" -o "${tmp_tar}"; then
         echo "  [ERROR] Failed to download ${label} release ${version} from:" >&2
         echo "          ${url}" >&2
         rm -f "${tmp_tar}"
@@ -2872,7 +2976,7 @@ refetch_release_tree() {
     echo "[DOWNLOAD] ${label} release ${version} (source tree restored around the existing runtime directories)..."
     tmp_tar="$(mktemp "/tmp/${label}-XXXXXX.tar.gz")"
     staging="$(mktemp -d "${WORK_DIR}/.${label}-release.XXXXXX")"
-    if ! curl -fsSL "${url}" -o "${tmp_tar}"; then
+    if ! fetch "${url}" -o "${tmp_tar}"; then
         echo "  [ERROR] Failed to download ${label} release ${version} from:" >&2
         echo "          ${url}" >&2
         rm -f "${tmp_tar}"
@@ -2934,11 +3038,87 @@ write_install_state() {
         echo "DB_DATA_DIR=${DB_DATA_DIR}"
         echo "DB_DATA_PREEXISTED=${preexisting}"
         echo "DB_MANAGED_BY=${DB_MANAGED_BY}"
+        # Package repository configurations this installation created; only those are removed by --purge.
+        echo "DB_REPOSITORIES_CREATED=${DB_REPOSITORIES_CREATED# }"
         echo "CONFIG_FILE=${CONFIG_FILE}"
         echo "REGISTRY_CREDENTIAL_FILE=${REGISTRY_CREDENTIAL_SOURCE}"
     } > "${tmp}"
     mv -f "${tmp}" "${INSTALL_STATE_FILE}"
 }
+
+# database_package_candidates — the packages the bundled database consists of.
+# Keep in step with database_packages in uninstall.sh.
+database_package_candidates() {
+    if [ "${DATABASE_TYPE}" = "postgresql" ]; then
+        printf '%s\n' postgresql-15 postgresql-client-15 postgresql-common postgresql-client-common \
+            postgresql15-server postgresql15 postgresql-server postgresql
+    else
+        printf '%s\n' mysql-server mysql-community-server mysql-client mysql-community-client \
+            mysql-community-server-core mysql-community-client-core mysql-community-client-plugins mysql-common
+    fi
+}
+
+# rollback_failed_install <exit status> — EXIT trap. A failed installation must
+# not leave the bundled database behind when this run created it: the next
+# attempt in another directory would generate other passwords and could never
+# connect to it. Only what this run created is removed. A database whose data
+# or packages existed before the run (a reinstall) and an external database are
+# never touched.
+rollback_failed_install() {
+    local rc="$1" pkg unit repo planned removal extra
+    [ "${rc}" -ne 0 ] || return 0
+    [ "${DB_CREATED_THIS_RUN:-false}" = "true" ] || return 0
+    trap - EXIT
+    set +e
+    echo "" >&2
+    echo "[ROLLBACK] The installation failed (exit status ${rc}). This run created the bundled ${DATABASE_TYPE} database;" >&2
+    echo "           what it created is removed again so that the host is left as it was." >&2
+    for unit in ${SYSTEMD_UNITS_STARTED:-}; do
+        run_sudo systemctl disable --now "${unit}" >/dev/null 2>&1
+    done
+    if [ "${DATABASE_TYPE}" = "postgresql" ]; then
+        for unit in postgresql@15-main postgresql-15 postgresql; do run_sudo systemctl stop "${unit}" >/dev/null 2>&1; done
+    else
+        for unit in mysqld mysql; do run_sudo systemctl stop "${unit}" >/dev/null 2>&1; done
+    fi
+    if [ -n "${DB_DATA_DIR}" ] && run_sudo rm -rf -- "${DB_DATA_DIR}"; then
+        echo "  [OK]   Removed the data directory ${DB_DATA_DIR}" >&2
+    fi
+    if [ "${DB_PACKAGES_PREEXISTING}" = "false" ]; then
+        planned="$(database_package_candidates)"
+        for pkg in ${planned}; do
+            removal="$(run_sudo apt-get -s purge "${pkg}" 2>/dev/null | sed -n '/will be REMOVED:/,/^[0-9]* upgraded/p' | grep -E '^[[:space:]]+[a-z0-9]' | sed -E 's/^[[:space:]]+//; s/[\[*].*//' | sort -u)"
+            extra=""
+            [ -n "${removal}" ] && extra="$(printf '%s\n' "${removal}" | comm -23 - <(printf '%s\n' "${planned}" | sort -u))"
+            if [ -n "${extra}" ]; then
+                echo "  [WARN] Kept package ${pkg}: removing it would also remove $(printf '%s' "${extra}" | tr '\n' ' ')" >&2
+                continue
+            fi
+            if command -v apt-get >/dev/null 2>&1 && run_sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y "${pkg}" >/dev/null 2>&1; then
+                echo "  [OK]   Removed package ${pkg}" >&2
+            elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+                run_sudo "$(command -v dnf 2>/dev/null || command -v yum 2>/dev/null)" remove -y "${pkg}" >/dev/null 2>&1 && echo "  [OK]   Removed package ${pkg}" >&2
+            fi
+        done
+        # With the packages gone, their directories are empty leftovers.
+        if ! command -v dpkg >/dev/null 2>&1 || [ -z "$(dpkg -l 2>/dev/null | awk -v p="${DATABASE_TYPE}" '$1 ~ /^(ii|rc)/ && index($2, (p == "postgresql" ? "postgresql" : "mysql")) == 1 {print $2}')" ]; then
+            if [ "${DATABASE_TYPE}" = "postgresql" ]; then
+                for repo in /etc/postgresql /var/lib/postgresql /var/log/postgresql /var/run/postgresql; do run_sudo rm -rf -- "${repo}" 2>/dev/null; done
+            else
+                for repo in /etc/mysql /var/lib/mysql /var/log/mysql; do run_sudo rm -rf -- "${repo}" 2>/dev/null; done
+            fi
+        fi
+    fi
+    for repo in ${DB_REPOSITORIES_CREATED}; do
+        case "${repo}" in
+            pgdg) run_sudo rm -f /etc/apt/sources.list.d/pgdg.list /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg ;;
+            mysql) run_sudo rm -f /etc/apt/sources.list.d/mysql.list /usr/share/keyrings/mysql.gpg ;;
+        esac
+        echo "  [OK]   Removed the ${repo} package repository configuration" >&2
+    done
+    echo "[ROLLBACK] Done. Correct the cause and run ./install.sh again; the database is created anew." >&2
+}
+trap 'rollback_failed_install $?' EXIT
 
 # registry_tls_probe <registry_url> <timeout> — GET /health the way
 # orchestration-center's client connects (orchestrate/registry_client/client.py):
@@ -3207,6 +3387,11 @@ start_service() {
     if [ "${SERVICE_MANAGER}" = "systemd" ]; then
         echo "[START] ${label} (systemd unit ${unit})..."
         deploy_service_unit "${unit}" "$(render_service_unit "${service_root}" "${module}" "${log_file}" "${db_unit}")"
+        # systemd opens a StandardOutput=append: file as PID 1 before it switches
+        # to User=: a file created that way is root-owned 0600 and neither the
+        # service owner nor install.sh can read it later. An existing file is
+        # only opened, so the installing user creates it first.
+        if [ "$(id -u)" -ne 0 ] && [ ! -e "${log_file}" ]; then (umask 077; : > "${log_file}"); fi
         if ! run_sudo systemctl enable --now "${unit}" 2>&1; then
             echo "[ERROR] Failed to enable/start ${unit}." >&2
             exit 1
@@ -3326,7 +3511,7 @@ ask_with_retry() {
 validate_registry_url() {
     local rest hostport port
     if ! printf '%s' "${USER_REGISTRY_URL}" | grep -qE '^https?://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._~-]+)(:[0-9]{1,5})?(/[A-Za-z0-9._~/@-]*)?/?$'; then
-        echo "  [ERROR] Registry URL must be http(s)://host[:port][/base/path] without credentials, query or fragment: ${USER_REGISTRY_URL}"
+        echo "  [ERROR] Registry URL must start with http:// or https:// (http(s)://host[:port][/base/path] without credentials, query or fragment): ${USER_REGISTRY_URL}"
         return 1
     fi
     rest="${USER_REGISTRY_URL#*://}"
@@ -3411,7 +3596,11 @@ echo "         registry-center:       ${REGISTRY_VERSION} (${REGISTRY_VERSION_SO
 echo "           ${REGISTRY_SOURCE_URL}"
 echo "         orchestration-center:  ${ORCHESTRATION_VERSION} (${ORCHESTRATION_VERSION_SOURCE})"
 echo "           ${ORCHESTRATION_SOURCE_URL}"
-echo "         openan-portal:         ${PORTAL_VERSION} (${PORTAL_VERSION_SOURCE}); dist SHA256 pin: ${PORTAL_VERSION_PIN:-none: a tag without a pin is refused}"
+if [ "${CONFIG_VALUES[FRONTEND_TYPE]}" = "portal" ]; then
+    echo "         openan-portal:         ${PORTAL_VERSION} (${PORTAL_VERSION_SOURCE}); dist SHA256 pin: ${PORTAL_VERSION_PIN:-none: a tag without a pin is refused}"
+else
+    echo "         openan-portal:         not deployed (FRONTEND_TYPE=${CONFIG_VALUES[FRONTEND_TYPE]}; PORTAL_VERSION applies only with FRONTEND_TYPE=portal)"
+fi
 echo ""
 
 REGISTRY_DIR="${WORK_DIR}/registry-center"
@@ -3621,7 +3810,7 @@ install_python_standalone() {
     echo "  [DOWNLOAD] URL: $asset_url"
     local tmp_tar
     tmp_tar=$(mktemp /tmp/python-3.12-XXXXXX.tar.gz)
-    if ! curl -fsSL "$asset_url" -o "$tmp_tar"; then
+    if ! fetch "$asset_url" -o "$tmp_tar"; then
         echo "  [ERROR] Failed to download Python 3.12."
         rm -f "$tmp_tar"
         return 1
@@ -3909,7 +4098,7 @@ install_node_prebuilt() {
 
     local tmp_tar
     tmp_tar=$(mktemp /tmp/node-XXXXXX.tar.xz)
-    if ! curl -fsSL "$download_url" -o "$tmp_tar"; then
+    if ! fetch "$download_url" -o "$tmp_tar"; then
         echo "  [ERROR] Failed to download Node.js v${NODE_VERSION_TARGET}."
         rm -f "$tmp_tar"
         return 1
@@ -4187,6 +4376,19 @@ cleanup_sample_port() {
         if echo "$cmdline" | grep -qE "${OPENAN_PATTERNS}"; then
             echo "  [CLEAN] Stopping residual OpenAN sample PID ${pid} on port ${port}."
             kill "$pid" 2>/dev/null || true
+            # Let the stopped process release its port before the installation requires the port.
+            for _ in $(seq 1 10); do
+                kill -0 "${pid}" 2>/dev/null || break
+                sleep 0.5
+            done
+            if kill -0 "${pid}" 2>/dev/null; then
+                echo "  [CLEAN] PID ${pid} did not stop on SIGTERM; sending SIGKILL."
+                kill -9 "${pid}" 2>/dev/null || true
+                for _ in $(seq 1 10); do
+                    kill -0 "${pid}" 2>/dev/null || break
+                    sleep 0.5
+                done
+            fi
         else
             echo "  [WARN] Port ${port} listener PID ${pid} is not an OpenAN sample; leaving it untouched."
         fi
@@ -4326,6 +4528,11 @@ DB_PID=""
 DB_MANAGED_BY=""            # systemd:<unit> | pg_ctl:<data dir> | mysqld_safe:<pid file>; recorded for uninstall.sh
 DB_LOCATION="external ${DB_HOST}:${DB_PORT}"
 SELINUX_ADJUSTED=false
+# What this run created on the host and would otherwise leave behind when it
+# fails: the bundled database (data directory, packages, package repositories).
+DB_CREATED_THIS_RUN=false
+DB_PACKAGES_PREEXISTING=true
+DB_REPOSITORIES_CREATED=""
 
 require_database_root() {
     if [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1; then
@@ -4388,10 +4595,18 @@ setup_pgdg_apt() {
     local codename
     . /etc/os-release
     codename="${VERSION_CODENAME:-noble}"
-    run_sudo apt-get update -qq
+    if [ ! -e /etc/apt/sources.list.d/pgdg.list ] && [ ! -e /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg ]; then
+        DB_REPOSITORIES_CREATED="${DB_REPOSITORIES_CREATED} pgdg"
+    fi
+    # Only brings the indexes for the tools up to date; a source left by an
+    # earlier failed attempt must not stop the installer before it is repaired.
+    run_sudo apt-get update -qq 2>/dev/null || true
     run_sudo apt-get install -y -qq curl ca-certificates gnupg
     run_sudo install -d -m 0755 /usr/share/postgresql-common/pgdg
-    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | run_sudo gpg --batch --yes --dearmor -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
+    fetch https://www.postgresql.org/media/keys/ACCC4CF8.asc | run_sudo gpg --batch --yes --dearmor -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
+    # gpg --dearmor creates the keyring 0600; apt reads it as the unprivileged
+    # _apt user and reports NO_PUBKEY for a key it cannot read.
+    run_sudo chmod 0644 /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
     echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt ${codename}-pgdg main" | run_sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
     run_sudo apt-get update -qq
 }
@@ -4443,9 +4658,22 @@ install_mysql84() {
     fi
     if [ "$distro" = "debian" ]; then
         . /etc/os-release
-        run_sudo apt-get update -qq
+        if [ ! -e /etc/apt/sources.list.d/mysql.list ] && [ ! -e /usr/share/keyrings/mysql.gpg ]; then
+            DB_REPOSITORIES_CREATED="${DB_REPOSITORIES_CREATED} mysql"
+        fi
+        # This first refresh only brings the indexes for the tools up to date. It
+        # may fail when an earlier attempt left a MySQL source behind that apt
+        # cannot verify yet; the source is written again below and the second
+        # refresh must then succeed.
+        run_sudo apt-get update -qq 2>/dev/null || true
         run_sudo apt-get install -y -qq curl ca-certificates gnupg lsb-release
-        curl -fsSL https://repo.mysql.com/RPM-GPG-KEY-mysql-2023 | run_sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/mysql.gpg
+        # RPM-GPG-KEY-mysql-2025 is the repository key with its validity extended
+        # to 2027; the 2023 file is the same key after it expired and apt rejects
+        # signatures of an expired key.
+        fetch https://repo.mysql.com/RPM-GPG-KEY-mysql-2025 | run_sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/mysql.gpg
+        # gpg --dearmor creates the keyring 0600; apt reads it as the unprivileged
+        # _apt user and reports NO_PUBKEY for a key it cannot read.
+        run_sudo chmod 0644 /usr/share/keyrings/mysql.gpg
         echo "deb [signed-by=/usr/share/keyrings/mysql.gpg] https://repo.mysql.com/apt/${ID}/ ${VERSION_CODENAME} mysql-8.4-lts mysql-tools" | run_sudo tee /etc/apt/sources.list.d/mysql.list >/dev/null
         run_sudo apt-get update -qq
         run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
@@ -4471,7 +4699,11 @@ install_mysql84() {
 start_postgresql15() {
     local pg_bin="" pg_conf="" started=false unit
     for candidate in /usr/lib/postgresql/15/bin /usr/pgsql-15/bin; do [ -x "$candidate/pg_ctl" ] && pg_bin="$candidate"; done
-    if [ "$DB_DATA_EXISTED" = "false" ] && [ ! -s "$DB_DATA_DIR/PG_VERSION" ]; then
+    # The data directory is 0700 and owned by postgres: as the installing user
+    # the file tests below cannot look inside it, so they run through sudo.
+    # On Debian/Ubuntu the postgresql-15 package has already created and
+    # started 15/main when the fresh install returns; the test must see it.
+    if [ "$DB_DATA_EXISTED" = "false" ] && ! run_sudo test -s "$DB_DATA_DIR/PG_VERSION"; then
         if command -v pg_createcluster >/dev/null 2>&1; then
             run_sudo pg_createcluster 15 main
         elif command -v postgresql-setup >/dev/null 2>&1; then
@@ -4504,7 +4736,7 @@ start_postgresql15() {
         if ! port_in_use "$DB_PORT"; then
             run_as_postgres "$pg_bin/pg_ctl" -w -D "$DB_DATA_DIR" -l "$DB_DATA_DIR/openan-postgresql.log" -o "-p ${DB_PORT}" start
         fi
-        if [ -f "$DB_DATA_DIR/postmaster.pid" ]; then DB_PID="$(run_sudo head -n 1 "$DB_DATA_DIR/postmaster.pid")"; fi
+        if run_sudo test -f "$DB_DATA_DIR/postmaster.pid"; then DB_PID="$(run_sudo head -n 1 "$DB_DATA_DIR/postmaster.pid")"; fi
         DB_LOCATION="pg_ctl ${DB_HOST}:${DB_PORT}"
         DB_MANAGED_BY="pg_ctl:${DB_DATA_DIR}"
     fi
@@ -4512,7 +4744,7 @@ start_postgresql15() {
 
 start_mysql84() {
     local started=false unit mysqld_safe_bin
-    if [ "$DB_DATA_EXISTED" = "false" ] && [ ! -d "$DB_DATA_DIR/mysql" ]; then
+    if [ "$DB_DATA_EXISTED" = "false" ] && ! run_sudo test -d "$DB_DATA_DIR/mysql"; then
         run_sudo mkdir -p "$DB_DATA_DIR"
         run_sudo chown mysql:mysql "$DB_DATA_DIR"
         run_sudo mysqld --initialize-insecure --user=mysql --datadir="$DB_DATA_DIR"
@@ -4678,12 +4910,26 @@ resolve_database() {
     require_database_root
     snapshot_database_directory "$distro"
     if [ "$DATABASE_TYPE" = "postgresql" ]; then
+        if command -v psql >/dev/null 2>&1 || { command -v dpkg >/dev/null 2>&1 && dpkg -s postgresql-15 2>/dev/null | grep -q 'Status: install ok installed'; }; then
+            DB_PACKAGES_PREEXISTING=true
+        else
+            DB_PACKAGES_PREEXISTING=false
+        fi
         install_postgresql15 "$distro"
         start_postgresql15
+        # From here on the data directory exists because of this run: a later
+        # failure removes it again (rollback_failed_install).
+        [ "$DB_DATA_EXISTED" = "false" ] && DB_CREATED_THIS_RUN=true
         initialize_postgresql_accounts
     else
+        if command -v mysqld >/dev/null 2>&1 || [ -x /usr/sbin/mysqld ]; then
+            DB_PACKAGES_PREEXISTING=true
+        else
+            DB_PACKAGES_PREEXISTING=false
+        fi
         install_mysql84 "$distro"
         start_mysql84
+        [ "$DB_DATA_EXISTED" = "false" ] && DB_CREATED_THIS_RUN=true
         initialize_mysql_accounts
     fi
 }
@@ -4694,7 +4940,7 @@ wait_for_application_database() {
     local python_bin="$1" label="$2" db_name="$3" db_user="$4" db_password="$5"
     DB_LABEL="$label" DB_KIND="$DATABASE_TYPE" DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" \
         DB_NAME="$db_name" DB_USERNAME="$db_user" DB_PASSWORD="$db_password" \
-        DATABASE_INTERNAL="$DATABASE_INTERNAL" "$python_bin" - <<'PY'
+        DATABASE_INTERNAL="$DATABASE_INTERNAL" DB_DATA_PREEXISTED="${DB_DATA_EXISTED}" "$python_bin" - <<'PY'
 import os
 import sys
 import time
@@ -4728,17 +4974,27 @@ else:
     print(f"[ERROR] Timed out connecting {label} to its {kind} database: {last_error}", file=sys.stderr)
     if os.environ["DATABASE_INTERNAL"] == "false":
         print("        Ask the DBA to precreate the separate database/user and grant access.", file=sys.stderr)
+    elif os.environ.get("DB_DATA_PREEXISTED") == "true":
+        # One bundled database belongs to one installation directory: a second
+        # directory generates its own passwords and cannot match the kept accounts.
+        print("        The bundled database existed before this installation directory was used, so its")
+        print("        accounts keep the passwords of the installation that created them. Reinstall into")
+        print("        that directory with its original config.env, or remove the database first with")
+        print("        that installation's uninstall.sh --purge.", file=sys.stderr)
     raise SystemExit(1)
 PY
 }
 
 wait_for_application_schema() {
     local python_bin="$1" runtime_file="$2" role="$3" label="$4" attempt output last_output=""
+    # The role is passed as an argument: run_with_runtime_env drops every
+    # inherited DB_* variable, so it cannot travel through the environment.
     for attempt in $(seq 1 60); do
-        if output="$(DB_ROLE="${role}" run_with_runtime_env "${runtime_file}" "${python_bin}" - <<'PY'
+        if output="$(run_with_runtime_env "${runtime_file}" "${python_bin}" - "${role}" <<'PY'
 import os
+import sys
 
-role = os.environ["DB_ROLE"]
+role = sys.argv[1]
 kind = os.environ["PERSISTENCE_MODE"]
 if kind not in ("postgresql", "mysql"):
     raise SystemExit(1)
@@ -4965,8 +5221,8 @@ source venv/bin/activate
 
 # Install dependencies
 echo "[PIP] Installing registry-center dependencies..."
-pip install --upgrade pip -q
-pip install -r requirements.txt -q
+pip install --timeout 60 --retries 5 --upgrade pip -q
+pip install --timeout 60 --retries 5 -r requirements.txt -q
 
 # TLS material of the registry-center listener (etc/ssl). With HTTPS off
 # nothing is generated. REGISTRY_TLS_DIR names an operator bundle; otherwise the
@@ -5238,9 +5494,9 @@ source venv/bin/activate
 
 # Install backend dependencies
 echo "[PIP] Installing orchestration-center backend dependencies..."
-pip install --upgrade pip -q
+pip install --timeout 60 --retries 5 --upgrade pip -q
 if [ -f "requirements.txt" ]; then
-    pip install -r requirements.txt -q
+    pip install --timeout 60 --retries 5 -r requirements.txt -q
 fi
 
 # TLS material of the orchestration-center listener (etc/ssl): operator bundle
@@ -5251,8 +5507,8 @@ echo "[TLS] Preparing orchestration-center TLS material..."
 prepare_tls_bundle ORCH "${ORCHESTRATION_DIR}" orchestration-center ORCH_TLS_SOURCE
 ORCH_TLS_CRL="${TLS_CRL}"
 
-# Web entry (deployment contract L20, L189): the openan-portal release, or
-# the workflow-designer build when that is selected or the fallback applies.
+# Web entry (deployment contract L20, L189): the workflow-designer build by
+# default, or the openan-portal release when that is selected.
 echo "[FRONTEND] Selecting the web entry (FRONTEND_TYPE=${CONFIG_VALUES[FRONTEND_TYPE]})..."
 resolve_portal_media
 if [ "${FRONTEND_TYPE_EFFECTIVE}" = "portal" ]; then
@@ -5523,22 +5779,6 @@ echo "    --no-validate        Skip validation"
 echo "    -h, --help           Show help"
 echo ""
 
-# --- Sample Agents Interactive Prompt ---
-if [ "${INSTALL_ORCHESTRATION}" = "true" ] && [ "${START_SAMPLE}" = "false" ] && [ "${NON_INTERACTIVE}" = "false" ]; then
-    echo ""
-    echo "[INPUT] Sample agents server provides demo agents for testing (port 8080)."
-    read -r -p "        Start sample agents server? [y/N]: " START_SAMPLE_INPUT < /dev/tty || START_SAMPLE_INPUT=""
-    case "${START_SAMPLE_INPUT}" in
-        [yY]|[yY][eE][sS])
-            START_SAMPLE=true
-            echo "  [OK] Sample agents server will be started."
-            ;;
-        *)
-            echo "  [SKIP] Sample agents server will not be started."
-            ;;
-    esac
-fi
-
 # =============================================================================
 # Step 3.7: Configure Nginx (the public entry and the backend routes)
 # =============================================================================
@@ -5724,15 +5964,78 @@ if [ "${INSTALL_ORCHESTRATION}" = "true" ]; then
     OC_STARTED=true
 fi
 
+# stop_examples <pid> — the examples server does not always exit on SIGTERM
+# (its graceful shutdown can hang), so it gets a few seconds and then SIGKILL,
+# as uninstall.sh does with sample processes.
+stop_examples() {
+    local pid="$1" _
+    kill "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 10); do kill -0 "${pid}" 2>/dev/null || return 0; sleep 0.5; done
+    kill -9 "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 10); do kill -0 "${pid}" 2>/dev/null || return 0; sleep 0.5; done
+    return 1
+}
+
+# examples_pid — the PID of the examples server of this installation. The
+# server is started through run_with_runtime_env, whose subshell becomes the
+# Python process: the PID of the background job is not the server's.
+examples_pid() {
+    # "|| true": the installer runs with pipefail, so a pgrep without a match
+    # would make an assignment from this function fail and end the script;
+    # "no process yet" is the normal state of the first polling attempt.
+    { pgrep -u "$(id -u)" -f "^${ORCHESTRATION_DIR}/venv/bin/python -m samples.start_agents_server$" 2>/dev/null || true; } | head -n 1
+}
+
+# examples_listening <pid> — the examples server owns a listening socket. Its
+# ports come from the sample agent cards (the host agent and the SPN agents of
+# the pinned release), so the check names no port: the 8080 of earlier releases
+# is not used any more.
+examples_listening() {
+    command -v ss >/dev/null 2>&1 || return 1
+    ss -ltnp 2>/dev/null | grep -q "pid=${1},"
+}
+
 # Start agents examples server (provides sample agents for testing)
 if [ "${INSTALL_ORCHESTRATION}" = "true" ] && [ "${START_SAMPLE}" = "true" ]; then
 AGENTS_PORT=8080
 require_service_port "${AGENTS_PORT}" "agents examples server"
-echo "[START] agents examples server (http://127.0.0.1:${AGENTS_PORT})..."
+echo "[START] agents examples server (the addresses are those of the sample agent cards)..."
 cd "${ORCHESTRATION_DIR}"
-nohup "${ORCHESTRATION_DIR}/venv/bin/python" -m samples.start_agents_server > "${ORCHESTRATION_DIR}/agents-server.log" 2>&1 &
-AGENTS_PID=$!
-echo "  PID: ${AGENTS_PID}"
+# The examples register their cards in registry-center and therefore need the
+# managed environment of orchestration-center (AGENT_REGISTRY_URL, the
+# integration token). Started without it every call fails authentication and
+# registry-center bans this host for its cooldown, which also cuts off
+# orchestration-center and the nginx entry.
+run_with_runtime_env "${ORCH_RUNTIME_ENV}" \
+    nohup "${ORCHESTRATION_DIR}/venv/bin/python" -m samples.start_agents_server > "${ORCHESTRATION_DIR}/agents-server.log" 2>&1 &
+AGENTS_PID=""
+# The examples count as running only when their process listens and none of
+# the sample agents failed to initialize: an executor without its chat model
+# settings does not stop the whole server (the host agent keeps running), but
+# the examples are not usable then.
+for attempt in $(seq 1 30); do
+    # set -e with pipefail: no process found must not end the installation here.
+    AGENTS_PID="$(examples_pid || true)"
+    [ -n "${AGENTS_PID}" ] || break
+    examples_listening "${AGENTS_PID}" && break
+    sleep 1
+done
+examples_failed="$(grep -c 'Failed to initialize agent' "${ORCHESTRATION_DIR}/agents-server.log" 2>/dev/null || true)"
+if [ -z "${AGENTS_PID}" ] || ! examples_listening "${AGENTS_PID}"; then
+    # the installer runs with set -e: the command may fail once the server is gone
+    [ -z "${AGENTS_PID}" ] || stop_examples "${AGENTS_PID}" || true
+    AGENTS_PID=""
+    echo "  [WARN] The agents examples server did not start: it stopped again before any of its servers listened." >&2
+    echo "         Last lines of ${ORCHESTRATION_DIR}/agents-server.log:" >&2
+    { tail -n 5 "${ORCHESTRATION_DIR}/agents-server.log" 2>/dev/null || true; } | cut -c1-200 >&2
+elif [ "${examples_failed}" != "0" ]; then
+    stop_examples "${AGENTS_PID}" || true
+    AGENTS_PID=""
+    echo "  [WARN] ${examples_failed} sample agent(s) failed to initialize, so the examples are not usable; the server was stopped again." >&2
+    echo "         From ${ORCHESTRATION_DIR}/agents-server.log:" >&2
+    { grep 'Failed to initialize agent' "${ORCHESTRATION_DIR}/agents-server.log" 2>/dev/null | head -n 3 || true; } | cut -c1-200 >&2
+fi
+echo "  PID: ${AGENTS_PID:-none}"
 elif [ "${INSTALL_ORCHESTRATION}" = "true" ] && [ "${START_SAMPLE}" = "false" ]; then
 echo "[SKIP] agents examples server skipped (use --sample to enable)."
 fi
@@ -5800,7 +6103,7 @@ if [ "${OC_STARTED}" = "true" ]; then
     fi
 fi
 if [ -n "${AGENTS_PID}" ]; then
-    echo " agents examples server: http://127.0.0.1:8080  (PID: ${AGENTS_PID})"
+    echo " agents examples server: running (PID: ${AGENTS_PID}; addresses: the sample agent cards under orchestration-center/samples/agentcard)"
     STOP_PIDS="${STOP_PIDS} ${AGENTS_PID}"
 fi
 if [ -n "${NGINX_PID}" ]; then

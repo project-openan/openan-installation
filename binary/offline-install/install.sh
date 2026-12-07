@@ -33,8 +33,8 @@
 #
 # Every artifact that is consumed (service tarballs, portal dist, database
 # media) is verified against its SHA256 before anything is unpacked. The web
-# entry is the openan-portal release packed by pack.sh, or the
-# workflow-designer build when that is selected or the portal media is absent.
+# entry is the workflow-designer build by default, or the openan-portal
+# release packed by pack.sh when FRONTEND_TYPE=portal is configured.
 #
 # Lifecycle: this script deploys, it does not upgrade. Re-running it over an
 # existing installation reuses etc/, data/ and log/ (PKI and SQL accounts are
@@ -339,6 +339,19 @@ cleanup_sample_port() {
         if echo "${cmdline}" | grep -qE "${OPENAN_PATTERNS}"; then
             echo -e "  ${YELLOW}Stopping residual OpenAN sample PID ${pid} on port ${port}.${NC}"
             kill "${pid}" 2>/dev/null || true
+            # Let the stopped process release its port before the installation requires the port.
+            for _ in $(seq 1 10); do
+                kill -0 "${pid}" 2>/dev/null || break
+                sleep 0.5
+            done
+            if kill -0 "${pid}" 2>/dev/null; then
+                echo "  [CLEAN] PID ${pid} did not stop on SIGTERM; sending SIGKILL."
+                kill -9 "${pid}" 2>/dev/null || true
+                for _ in $(seq 1 10); do
+                    kill -0 "${pid}" 2>/dev/null || break
+                    sleep 0.5
+                done
+            fi
         elif [ -n "${pid}" ]; then
             echo -e "  ${YELLOW}⚠ Port ${port} listener PID ${pid} is not an OpenAN sample; leaving it untouched.${NC}"
         fi
@@ -786,7 +799,7 @@ fi
 
 # Every artifact that is about to be consumed is verified before anything is
 # unpacked or installed (design section 1.9). The portal dist is optional
-# media: without it the web entry falls back to workflow-designer.
+# media: it is consumed only when FRONTEND_TYPE=portal is configured.
 if [ -n "$REG_TARBALL" ]; then
     verify_media_checksum "$REG_TARBALL" "registry-center"
 fi
@@ -799,7 +812,7 @@ if [ "$INSTALL_ORCHESTRATION" = "true" ]; then
     if [ -n "$PORTAL_TARBALL" ]; then
         echo -e "  ${GREEN}✓${NC} Found: ${PORTAL_TARBALL}"
     else
-        echo -e "  ${YELLOW}⚠ openan-portal dist not found (openan-portal-dist-*.tar.gz): the web entry falls back to workflow-designer unless FRONTEND_TYPE=portal is configured.${NC}"
+        echo -e "  ${BLUE}ℹ openan-portal dist not found (openan-portal-dist-*.tar.gz); it is only needed for FRONTEND_TYPE=portal.${NC}"
     fi
 fi
 if [ -n "${REG_VERSION_FLAG}" ] && [ -z "$REG_TARBALL" ]; then
@@ -830,7 +843,7 @@ declare -A CONFIG_DEFAULTS=(
     [PUBLIC_PORT]="443"
     [PUBLIC_ENABLE_HTTPS]="true"
     [PUBLIC_TLS_DIR]=""
-    [FRONTEND_TYPE]="portal"
+    [FRONTEND_TYPE]="workflow-designer"
     [DATABASE_TYPE]="postgresql"
     [DATABASE_INTERNAL]="true"
     [DB_HOST]=""
@@ -1026,7 +1039,7 @@ PUBLIC_PORT="${CONFIG_VALUES[PUBLIC_PORT]}"
 PUBLIC_ENABLE_HTTPS="${CONFIG_VALUES[PUBLIC_ENABLE_HTTPS]}"
 PORTAL_VERSION="${CONFIG_VALUES[PORTAL_VERSION]}"
 # Registry-only has no OC backend/portal route. Reject only an explicitly
-# configured portal choice; the built-in placeholder falls back to designer.
+# configured portal choice; the default (workflow-designer) needs no change.
 if [ "${INSTALL_REGISTRY}" = "true" ] && [ "${INSTALL_ORCHESTRATION}" = "false" ]; then
     if [ "${CONFIG_ORIGINS[FRONTEND_TYPE]:-}" = "config" ] && [ "${CONFIG_VALUES[FRONTEND_TYPE]}" = "portal" ]; then
         echo -e "${RED}Error: FRONTEND_TYPE=portal is unavailable for registry-only installation.${NC}" >&2
@@ -1035,14 +1048,36 @@ if [ "${INSTALL_REGISTRY}" = "true" ] && [ "${INSTALL_ORCHESTRATION}" = "false" 
     CONFIG_VALUES[FRONTEND_TYPE]="workflow-designer"
 fi
 
+# refuse_missing_portal_media — FRONTEND_TYPE=portal was configured and the
+# bundle carries no portal dist. Nothing has been unpacked when this is called.
+refuse_missing_portal_media() {
+    echo -e "${RED}Error: FRONTEND_TYPE=portal is configured but the offline bundle has no portal dist (openan-portal-dist-*.tar.gz in dist/ or beside install.sh).${NC}" >&2
+    echo "       Pack it with './pack.sh --orc' (or --portal), transfer it, or set FRONTEND_TYPE=workflow-designer." >&2
+    exit 1
+}
+
 # Media versions of this run (design section 1.9): always printed, asserted
-# when a version flag or an explicit config.env value names a version. The
-# portal dist is asserted when it is consumed (Step 6).
+# when a version flag or an explicit config.env value names a version.
 if [ -n "$REG_TARBALL" ]; then
     assert_media_version "$REG_TARBALL" "registry-center" "$(expected_version REGISTRY_VERSION "${REG_VERSION_FLAG}")" "registry-center"
 fi
 if [ -n "$ORC_TARBALL" ]; then
     assert_media_version "$ORC_TARBALL" "orchestration-center" "$(expected_version ORCHESTRATION_VERSION "${ORC_VERSION_FLAG}")" "orchestration-center"
+fi
+# The portal dist that the web entry will use is media like the service
+# tarballs: it is verified and its version asserted here, with them, before a
+# secret is generated or anything is unpacked. A corrupted or incomplete
+# portal dist used to be noticed only after both services had been extracted
+# and configured (resolve_portal_media ran in Step 6). With
+# FRONTEND_TYPE=workflow-designer the portal dist is not consumed and a
+# damaged copy beside it does not refuse the installation.
+if [ "${INSTALL_ORCHESTRATION}" = "true" ] && [ "${CONFIG_VALUES[FRONTEND_TYPE]}" = "portal" ]; then
+    if [ -n "$PORTAL_TARBALL" ]; then
+        verify_media_checksum "$PORTAL_TARBALL" "openan-portal dist"
+        assert_media_version "$PORTAL_TARBALL" "openan-portal-dist" "$(expected_version PORTAL_VERSION "")" "openan-portal dist"
+    elif [ "${CONFIG_ORIGINS[FRONTEND_TYPE]:-}" = "config" ]; then
+        refuse_missing_portal_media
+    fi
 fi
 
 NON_INTERACTIVE=false
@@ -1163,6 +1198,40 @@ fi
 # the booleans (configure.py:218-220) and "verify_client requires HTTPS"
 # (configure.py:254-256). Keys of a component that is not installed are not
 # consumed and therefore not checked.
+# --- Sample Agents Interactive Prompt ---
+# Asked here, before any TLS material is generated: a "yes" then takes the
+# same path as --sample below, which turns on the HTTPS of the
+# orchestration-center backend that the sample agents need. Asked in Step 7
+# it came after that material was generated, and the agents then failed with
+# "declares HTTPS but TLS certificate/key is missing". The chat model is
+# still configured later in this run, before the services start.
+if [ "${INSTALL_ORCHESTRATION}" = "true" ] && [ "${START_SAMPLE}" = "false" ] && [ "${NON_INTERACTIVE}" = "false" ]; then
+    echo ""
+    echo -e "  ${YELLOW}Sample agents server provides demo agents for testing (the addresses are those of the sample agent cards).${NC}"
+    read -r -p "        Start sample agents server? [y/N]: " START_SAMPLE_INPUT < /dev/tty || START_SAMPLE_INPUT=""
+    case "${START_SAMPLE_INPUT}" in
+        [yY]|[yY][eE][sS])
+            START_SAMPLE=true
+            echo -e "  ${GREEN}✓${NC} Sample agents server will be started."
+            ;;
+        *)
+            echo -e "  ${YELLOW}⚠ Sample agents server will not be started.${NC}"
+            ;;
+    esac
+fi
+
+# The sample agents (--sample, or the prompt above) serve HTTPS with the
+# certificate of
+# orchestration-center and cannot start without it: their cards declare https
+# URLs and host_agent/service.py takes the key pair from etc/ssl. --sample
+# therefore turns the HTTPS of the orchestration-center backend on. The public
+# entry and registry-center are unchanged.
+if [ "${START_SAMPLE}" = "true" ] && [ "${CONFIG_VALUES[ORCH_ENABLE_HTTPS]}" != "true" ]; then
+    CONFIG_VALUES[ORCH_ENABLE_HTTPS]="true"
+    echo -e "${BLUE}[INFO] The sample agents need the TLS certificate of orchestration-center;${NC}"
+    echo "       ORCH_ENABLE_HTTPS is turned on for the orchestration-center backend."
+fi
+
 validate_tls_config() {
     local key role host
     local -a roles=()
@@ -1954,7 +2023,9 @@ if action == "generate":
         "# (python -m agent_registry.integration.token_digest). Never store a plaintext token here.\n"
         "credential.orchestration.identity=orchestration-service\n"
         f"credential.orchestration.token_hash={digest}\n"
-        "credential.orchestration.role=partner_service\n"
+        "# role vendor_agent: since v1.0.1 registry-center lets only vendor_agent and nms_oss\n"
+        "# register agent cards on its main port; partner_service and analytics_tool are read-only there.\n"
+        "credential.orchestration.role=vendor_agent\n"
         "credential.orchestration.enabled=true\n"
     )
     try:
@@ -1982,16 +2053,28 @@ def same_digest(value):
         return False
 
 
-valid = any(
-    same_digest(value)
+matching_roles = {
+    credentials.get(name[:-len("token_hash")] + "role")
+    for name, value in credentials.items() if name.endswith(".token_hash")
+    and same_digest(value)
     and credentials.get(name[:-len("token_hash")] + "enabled", "true").lower() != "false"
     and credentials.get(name[:-len("token_hash")] + "identity")
-    and credentials.get(name[:-len("token_hash")] + "role") in ROLES
-    for name, value in credentials.items() if name.endswith(".token_hash")
-)
+}
+valid = any(role in ROLES for role in matching_roles)
 if not valid:
     print("REGISTRY_ACCESS_TOKEN has no enabled matching identity in credential file", file=sys.stderr)
     raise SystemExit(1)
+# orchestration-center registers, updates and removes agent cards on the main
+# port of registry-center. Since registry-center v1.0.1 (agent_registry/
+# main_auth.py) only vendor_agent and nms_oss may do so; every other role is
+# answered with 403 and no agent can be registered. The file is the operator's,
+# so this is a warning, not a refusal.
+CARD_WRITE_ROLES = {"vendor_agent", "nms_oss"}
+if matching_roles and not matching_roles & CARD_WRITE_ROLES:
+    print(f"[WARN] The identity matching REGISTRY_ACCESS_TOKEN has role(s) {', '.join(sorted(r or 'none' for r in matching_roles))}."
+          " registry-center v1.0.1 and later refuse agent card registration from that role (403),"
+          " so orchestration-center cannot register agents. Use role vendor_agent (own cards) or nms_oss.",
+          file=sys.stderr)
 print("  [OK] REGISTRY_ACCESS_TOKEN matches an enabled identity in the credential file.")
 PY
 }
@@ -2520,6 +2603,35 @@ certificate_san_require() {
     echo -e "  ${GREEN}✓ ${label} SAN: ${list}${NC}"
 }
 
+# certificate_key_require <label> <certificate> — registry-center and
+# orchestration-center refuse to start with an RSA key shorter than 3072 bits
+# or an elliptic curve key shorter than 256 bits (common/cert/
+# cert_validater.py). An operator bundle is checked against that rule here,
+# when it is accepted, with a message that names the requirement; otherwise
+# the installation stops later at the service's own validation.
+certificate_key_require() {
+    local label="$1" certificate="$2" text algorithm bits minimum kind
+    text="$(openssl x509 -in "${certificate}" -noout -text 2>/dev/null)" || text=""
+    algorithm="$(printf '%s\n' "${text}" | sed -nE 's/^ *Public Key Algorithm: *//p' | head -n 1)"
+    bits="$(printf '%s\n' "${text}" | sed -nE 's/^ *Public-Key: *\(([0-9]+) bit\).*/\1/p' | head -n 1)"
+    case "${algorithm}" in
+        rsaEncryption) minimum=3072; kind="RSA" ;;
+        id-ecPublicKey) minimum=256; kind="elliptic curve" ;;
+        *)
+            echo "[ERROR] ${label} uses a key algorithm the services do not accept (${algorithm:-unknown}): ${certificate}" >&2
+            echo "        registry-center and orchestration-center accept RSA and ECDSA keys." >&2
+            exit 1
+            ;;
+    esac
+    if [ -z "${bits}" ] || [ "${bits}" -lt "${minimum}" ]; then
+        echo "[ERROR] ${label} has a ${kind} key of ${bits:-an unknown} bits: ${certificate}" >&2
+        echo "        registry-center and orchestration-center require ${kind} keys of at least ${minimum} bits." >&2
+        echo "        Have the certificate re-issued with a longer key; a 2048-bit RSA key is not sufficient." >&2
+        exit 1
+    fi
+    echo "  [OK] ${label} key: ${kind} ${bits} bits"
+}
+
 # tls_material <directory> <label> <name>... — configure.py material(): every
 # named file must exist in the directory.
 tls_material() {
@@ -2738,6 +2850,8 @@ prepare_tls_bundle() {
         if [ "${verify}" = "true" ]; then names+=(probe-client.cer probe-client.key); fi
         tls_material "${source_dir}" "${role} TLS/probe" "${names[@]}"
         certificate_san_require "${dns_name} server certificate" "${source_dir}/server.cer" "${required[@]}"
+        certificate_key_require "${dns_name} server certificate" "${source_dir}/server.cer"
+        certificate_key_require "${dns_name} trusted CA certificate" "${source_dir}/trust.cer"
         # Nothing is written before the bundle passed its checks.
         mkdir -p "${ssl_dir}"
         chmod 700 "${ssl_dir}"
@@ -2852,6 +2966,15 @@ prepare_registry_client_bundle() {
             tls_material "${source_dir}" "Registry client mTLS" client.cer client_key.pem
             install_private_file "${source_dir}/client.cer" "${client_dir}/client.cer"
             install_private_file "${source_dir}/client_key.pem" "${client_dir}/client_key.pem"
+            # An encrypted client key needs its password, both for the check the
+            # installer makes before orchestration-center starts and for the
+            # service itself (REGISTRY_CLIENT_KEY_PASSWORD). The bundle carries it
+            # in cert_pwd; an unencrypted key has no such file.
+            if [ -f "${source_dir}/cert_pwd" ]; then
+                ORCH_PRIVATE[REGISTRY_CLIENT_KEY_PASSWORD]="$(tr -d '\r\n' < "${source_dir}/cert_pwd")"
+            else
+                unset 'ORCH_PRIVATE[REGISTRY_CLIENT_KEY_PASSWORD]'
+            fi
         fi
         REGISTRY_CLIENT_TLS_SOURCE="operator bundle ${source_dir}"
     elif [ "${INSTALL_REGISTRY}" = "true" ] && [ "${REGISTRY_TLS_SOURCE}" = "self-signed" ]; then
@@ -3442,14 +3565,16 @@ stage_portal_dist() {
 }
 
 # resolve_portal_media — decide the web entry from the media found in Step 1
-# (design sections 1.8 and 3.1). The portal dist is verified against its
-# checksum and, when PORTAL_VERSION is configured explicitly, its version.
-#   FRONTEND_TYPE=portal configured: missing media, a failed verification or
-#     an unexpected layout refuse the installation.
-#   FRONTEND_TYPE not configured (built-in portal): a bundle without portal
-#     media degrades to workflow-designer with a warning (deployment contract
-#     L189). Media that is present but fails verification still refuses: that
-#     is corruption, not a release without portal.
+# (design sections 1.8 and 3.1). The checksum and, when PORTAL_VERSION is
+# configured explicitly, the version of the portal dist were verified right
+# after the configuration was read; what remains here is its layout.
+#   FRONTEND_TYPE=portal configured: missing media or an unexpected layout
+#     refuse the installation.
+#   FRONTEND_TYPE=portal not set in config.env (the built-in default is
+#     workflow-designer, so this is not reached by default): a bundle without
+#     portal media degrades to workflow-designer with a warning (deployment
+#     contract L189). Media that is present but fails verification still
+#     refuses: that is corruption, not a release without portal.
 # Sets FRONTEND_TYPE_EFFECTIVE; for the portal also PORTAL_DIST_FILE,
 # PORTAL_DIST_DIR and PORTAL_DIST_ROOT.
 resolve_portal_media() {
@@ -3464,17 +3589,13 @@ resolve_portal_media() {
     [ "${CONFIG_ORIGINS[FRONTEND_TYPE]:-}" = "config" ] && explicit=true
     if [ -z "${PORTAL_TARBALL}" ]; then
         if [ "${explicit}" = "true" ]; then
-            echo -e "${RED}Error: FRONTEND_TYPE=portal is configured but the offline bundle has no portal dist (openan-portal-dist-*.tar.gz in dist/ or beside install.sh).${NC}" >&2
-            echo "       Pack it with './pack.sh --orc' (or --portal), transfer it, or set FRONTEND_TYPE=workflow-designer." >&2
-            exit 1
+            refuse_missing_portal_media
         fi
         FRONTEND_TYPE_EFFECTIVE="workflow-designer"
         echo -e "  ${YELLOW}⚠ The bundle carries no portal dist; the web entry falls back to workflow-designer (deployment contract L189).${NC}"
         echo "       Set FRONTEND_TYPE=workflow-designer in config.env to make the fallback explicit."
         return 0
     fi
-    verify_media_checksum "${PORTAL_TARBALL}" "openan-portal dist"
-    assert_media_version "${PORTAL_TARBALL}" "openan-portal-dist" "$(expected_version PORTAL_VERSION "")" "openan-portal dist"
     if ! stage_portal_dist "${PORTAL_TARBALL}"; then
         echo -e "${RED}Error: the portal dist ${PORTAL_TARBALL} is not a usable release; refusing to install it.${NC}" >&2
         exit 1
@@ -3758,6 +3879,11 @@ start_service() {
     if [ "${SERVICE_MANAGER}" = "systemd" ]; then
         echo -e "${BLUE}[START] ${label} (systemd unit ${unit})...${NC}"
         deploy_service_unit "${unit}" "$(render_service_unit "${service_root}" "${module}" "${log_file}" "${db_unit}")"
+        # systemd opens a StandardOutput=append: file as PID 1 before it switches
+        # to User=: a file created that way is root-owned 0600 and neither the
+        # service owner nor install.sh can read it later. An existing file is
+        # only opened, so the installing user creates it first.
+        if [ "$(id -u)" -ne 0 ] && [ ! -e "${log_file}" ]; then (umask 077; : > "${log_file}"); fi
         if ! run_sudo systemctl enable --now "${unit}" 2>&1; then
             echo -e "${RED}Error: Failed to enable/start ${unit}.${NC}" >&2
             exit 1
@@ -4125,6 +4251,7 @@ PY
 }
 
 DB_DATA_EXISTED=false
+BUNDLED_DB_STARTED_THIS_RUN=false
 DB_DATA_DIR="${SCRIPT_DIR}/.openan/db/data/${DATABASE_TYPE}"
 DB_MEDIA_DIR="${SCRIPT_DIR}/.openan/db/${DATABASE_TYPE}"
 DB_RUN_DIR="${SCRIPT_DIR}/.openan/run"
@@ -4595,6 +4722,72 @@ EOSQL
     DB_LOCATION="offline mysqld 127.0.0.1:${DB_PORT} (data: ${DB_DATA_DIR})"
 }
 
+# rollback_failed_install <exit status> — EXIT trap. A failed installation
+# must not leave behind what this run started: the service units it enabled,
+# and the bundled database it created. A data directory left by a failed run
+# would be taken for a kept database by the next attempt, which then never
+# runs the fresh-only root initialization; and mysqld or postgres would keep
+# the database port. Only what this run created is removed. A database whose
+# data existed before the run is stopped and its data kept, as a default
+# uninstall keeps it; an external database is never touched. The service
+# directories, the nginx entry and the web root are kept: the next run in the
+# same directory restores the release around them and starts over.
+rollback_failed_install() {
+    local rc="$1" pid unit cmdline attempt stopped=false
+    [ "${rc}" -ne 0 ] || return 0
+    # Nothing this run started: no message.
+    if [ -z "${SYSTEMD_UNITS_STARTED:-}" ] && [ -z "${REGISTRY_PID}${OC_BACKEND_PID}" ] \
+            && [ "${BUNDLED_DB_STARTED_THIS_RUN}" != "true" ]; then
+        return 0
+    fi
+    trap - EXIT
+    set +e
+    echo "" >&2
+    echo "[ROLLBACK] The installation failed (exit status ${rc}). Stopping what this run started." >&2
+    for unit in ${SYSTEMD_UNITS_STARTED:-}; do
+        if run_sudo systemctl disable --now "${unit}" >/dev/null 2>&1; then
+            echo "  [OK]   Stopped and disabled ${unit}" >&2
+        fi
+    done
+    for pid in "${REGISTRY_PID}" "${OC_BACKEND_PID}"; do
+        if [ -n "${pid}" ] && [ -d "/proc/${pid}" ]; then
+            cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+            if printf '%s' "${cmdline}" | grep -qE 'agent_registry|orchestrate'; then
+                kill "${pid}" 2>/dev/null && echo "  [OK]   Stopped PID ${pid}" >&2
+            fi
+        fi
+    done
+    if [ "${BUNDLED_DB_STARTED_THIS_RUN}" = "true" ]; then
+        pid="${DB_PID}"
+        if [ "${DATABASE_TYPE}" = "postgresql" ] && [ -x "${DB_BIN_DIR}/pg_ctl" ]; then
+            LD_LIBRARY_PATH="${DB_MEDIA_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+                "${DB_BIN_DIR}/pg_ctl" -D "${DB_DATA_DIR}" stop -m fast >/dev/null 2>&1 || kill "${pid}" 2>/dev/null || true
+        elif [[ "${pid}" =~ ^[0-9]+$ ]] && [ -d "/proc/${pid}" ] \
+                && tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -q 'mysqld'; then
+            # mysqld shuts down cleanly on SIGTERM; it is never SIGKILLed.
+            kill "${pid}" 2>/dev/null || true
+        fi
+        for attempt in $(seq 1 60); do
+            if [ -z "${pid}" ] || [ ! -d "/proc/${pid}" ]; then stopped=true; break; fi
+            sleep 1
+        done
+        if [ "${stopped}" = "true" ]; then
+            echo "  [OK]   Stopped the bundled ${DATABASE_TYPE} database (PID ${pid})" >&2
+            if [ "${DB_DATA_EXISTED}" = "false" ]; then
+                rm -rf -- "${DB_DATA_DIR}"
+                echo "  [OK]   Removed the data directory ${DB_DATA_DIR} created by this run" >&2
+            else
+                echo "  [OK]   Kept the data directory ${DB_DATA_DIR}: it existed before this run" >&2
+            fi
+        else
+            echo "  [WARN] The bundled ${DATABASE_TYPE} database (PID ${pid}) did not stop; it is not killed." >&2
+            echo "         Its data directory is kept: ${DB_DATA_DIR}" >&2
+        fi
+    fi
+    echo "[ROLLBACK] Correct the cause and run ./install.sh again." >&2
+}
+trap 'rollback_failed_install $?' EXIT
+
 resolve_database() {
     if [ "${DATABASE_INTERNAL}" = "false" ]; then
         echo "  External ${DATABASE_TYPE} at ${DB_HOST}:${DB_PORT}; separate databases/users must be precreated."
@@ -4618,19 +4811,26 @@ resolve_database() {
     else
         start_and_initialize_mysql
     fi
+    # From here on this run started the bundled database: a later failure
+    # stops it again and removes the data directory if this run created it
+    # (rollback_failed_install).
+    BUNDLED_DB_STARTED_THIS_RUN=true
 }
 
 # Application credentials probe each service's own database. This is deliberately
 # not a root SELECT 1; independent post-start information_schema acceptance follows.
 wait_for_application_database() {
     local python_bin="$1" runtime_file="$2" label="$3"
-    DB_LABEL="${label}" DATABASE_INTERNAL="${DATABASE_INTERNAL}" \
-        run_with_runtime_env "${runtime_file}" "${python_bin}" - <<'PY'
+    # The label is passed as an argument: run_with_runtime_env drops every
+    # inherited DB_* variable, so DB_LABEL could not travel through the
+    # environment and the probe stopped with KeyError: 'DB_LABEL'.
+    DATABASE_INTERNAL="${DATABASE_INTERNAL}" \
+        run_with_runtime_env "${runtime_file}" "${python_bin}" - "${label}" <<'PY'
 import os
 import sys
 import time
 
-label = os.environ["DB_LABEL"]
+label = sys.argv[1]
 kind = os.environ["PERSISTENCE_MODE"]
 last_error = None
 for _ in range(60):
@@ -4667,11 +4867,14 @@ PY
 
 wait_for_application_schema() {
     local python_bin="$1" runtime_file="$2" role="$3" label="$4" attempt output last_output=""
+    # The role is passed as an argument: run_with_runtime_env drops every
+    # inherited DB_* variable, so it cannot travel through the environment.
     for attempt in $(seq 1 60); do
-        if output="$(DB_ROLE="${role}" run_with_runtime_env "${runtime_file}" "${python_bin}" - <<'PY'
+        if output="$(run_with_runtime_env "${runtime_file}" "${python_bin}" - "${role}" <<'PY'
 import os
+import sys
 
-role = os.environ["DB_ROLE"]
+role = sys.argv[1]
 kind = os.environ["PERSISTENCE_MODE"]
 if kind not in ("postgresql", "mysql"):
     raise SystemExit(1)
@@ -4949,9 +5152,9 @@ fi
 echo -e "  ${GREEN}✓${NC} Python dependencies installed"
 
 # Web entry (deployment contract L20, L189): the openan-portal release from
-# the bundle, or the workflow-designer build when that is selected or the
-# fallback applies. The decision is taken before the designer build, which
-# the portal makes unnecessary.
+# the bundle when FRONTEND_TYPE=portal is configured, otherwise the
+# workflow-designer build. The decision is taken before the designer build,
+# which the portal makes unnecessary.
 echo -e "  ${YELLOW}Selecting the web entry (FRONTEND_TYPE=${CONFIG_VALUES[FRONTEND_TYPE]})...${NC}"
 resolve_portal_media
 if [ "${FRONTEND_TYPE_EFFECTIVE}" = "portal" ]; then
@@ -5177,22 +5380,6 @@ echo "    ./configure_llm.sh --reg --orc"
 echo "    ./configure_llm.sh --model <model> --url <url> --api-key <key>"
 echo "    LLM_API_KEY=your-key ./configure_llm.sh --model <model> --url <url>"
 echo ""
-
-# --- Sample Agents Interactive Prompt ---
-if [ "${INSTALL_ORCHESTRATION}" = "true" ] && [ "${START_SAMPLE}" = "false" ] && [ "${NON_INTERACTIVE}" = "false" ]; then
-    echo ""
-    echo -e "  ${YELLOW}Sample agents server provides demo agents for testing (port 8080).${NC}"
-    read -r -p "        Start sample agents server? [y/N]: " START_SAMPLE_INPUT < /dev/tty || START_SAMPLE_INPUT=""
-    case "${START_SAMPLE_INPUT}" in
-        [yY]|[yY][eE][sS])
-            START_SAMPLE=true
-            echo -e "  ${GREEN}✓${NC} Sample agents server will be started."
-            ;;
-        *)
-            echo -e "  ${YELLOW}⚠ Sample agents server will not be started.${NC}"
-            ;;
-    esac
-fi
 echo ""
 
 # =============================================================================
@@ -5365,23 +5552,78 @@ if [ "${INSTALL_ORCHESTRATION}" = "true" ]; then
     OC_STARTED=true
 fi
 
+# stop_examples <pid> — the examples server does not always exit on SIGTERM
+# (its graceful shutdown can hang), so it gets a few seconds and then SIGKILL,
+# as uninstall.sh does with sample processes.
+stop_examples() {
+    local pid="$1" _
+    kill "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 10); do kill -0 "${pid}" 2>/dev/null || return 0; sleep 0.5; done
+    kill -9 "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 10); do kill -0 "${pid}" 2>/dev/null || return 0; sleep 0.5; done
+    return 1
+}
+
+# examples_pid — the PID of the examples server of this installation. The
+# server is started through run_with_runtime_env, whose subshell becomes the
+# Python process: the PID of the background job is not the server's.
+examples_pid() {
+    pgrep -u "$(id -u)" -f "^${ORC_VENV_DIR}/bin/python -m samples.start_agents_server$" | head -n 1
+}
+
+# examples_listening <pid> — the examples server owns a listening socket. Its
+# ports come from the sample agent cards (the host agent and the SPN agents of
+# the pinned release), so the check names no port: the 8080 of earlier releases
+# is not used any more.
+examples_listening() {
+    command -v ss >/dev/null 2>&1 || return 1
+    ss -ltnp 2>/dev/null | grep -q "pid=${1},"
+}
+
 # Start agents examples server (provides sample agents for testing)
 if [ "${INSTALL_ORCHESTRATION}" = "true" ] && [ "${START_SAMPLE}" = "true" ]; then
     AGENTS_PORT=8080
     require_service_port "${AGENTS_PORT}" "agents examples server"
-    echo -e "  ${YELLOW}Starting agents examples server (http://127.0.0.1:${AGENTS_PORT})...${NC}"
+    echo -e "  ${YELLOW}Starting agents examples server (the addresses are those of the sample agent cards)...${NC}"
     cd "$ORC_ROOT_DIR"
-    nohup "${ORC_VENV_DIR}/bin/python" -m samples.start_agents_server \
+    # The examples register their cards in registry-center and therefore need the
+    # managed environment of orchestration-center (AGENT_REGISTRY_URL, the
+    # integration token). Started without it every call fails authentication and
+    # registry-center bans this host for its cooldown, which also cuts off
+    # orchestration-center and the nginx entry.
+    run_with_runtime_env "${ORC_RUNTIME_ENV}" \
+        nohup "${ORC_VENV_DIR}/bin/python" -m samples.start_agents_server \
         > "${ORC_ROOT_DIR}/log/agents-server.log" 2>&1 &
-    AGENTS_PID=$!
-    sleep 2
-    if kill -0 "$AGENTS_PID" 2>/dev/null; then
-        echo -e "  ${GREEN}✓${NC} Sample agents server started (PID: ${AGENTS_PID})"
-    else
-        echo -e "${RED}  Error: Sample agents server failed to start.${NC}"
-        echo "  Check log: ${ORC_ROOT_DIR}/log/agents-server.log"
+    AGENTS_PID=""
+    # The examples count as running only when their process listens and none of
+    # the sample agents failed to initialize: an executor without its chat model
+    # settings does not stop the whole server (the host agent keeps running), but
+    # the examples are not usable then.
+    # The installer runs with set -e and pipefail: a lookup that finds no
+    # process (the server has exited) must not end the installation here
+    # without a word, the message below names the cause.
+    for attempt in $(seq 1 30); do
+        AGENTS_PID="$(examples_pid || true)"
+        [ -n "${AGENTS_PID}" ] || break
+        examples_listening "${AGENTS_PID}" && break
+        sleep 1
+    done
+    examples_failed="$(grep -c 'Failed to initialize agent' "${ORC_ROOT_DIR}/log/agents-server.log" 2>/dev/null || true)"
+    if [ -z "${AGENTS_PID}" ] || ! examples_listening "${AGENTS_PID}"; then
+        # the installer runs with set -e: the command may fail once the server is gone
+        [ -z "${AGENTS_PID}" ] || stop_examples "${AGENTS_PID}" || true
+        AGENTS_PID=""
+        echo -e "  ${RED}[WARN] The agents examples server did not start: it stopped again before any of its servers listened.${NC}"
+        echo "        Last lines of ${ORC_ROOT_DIR}/log/agents-server.log:"
+        { tail -n 5 "${ORC_ROOT_DIR}/log/agents-server.log" 2>/dev/null || true; } | cut -c1-200
+    elif [ "${examples_failed}" != "0" ]; then
+        stop_examples "${AGENTS_PID}" || true
+        AGENTS_PID=""
+        echo -e "  ${RED}[WARN] ${examples_failed} sample agent(s) failed to initialize, so the examples are not usable; the server was stopped again.${NC}"
+        echo "        From ${ORC_ROOT_DIR}/log/agents-server.log:"
+        { grep 'Failed to initialize agent' "${ORC_ROOT_DIR}/log/agents-server.log" 2>/dev/null | head -n 3 || true; } | cut -c1-200
     fi
-    cd "$SCRIPT_DIR"
+    echo "  PID: ${AGENTS_PID:-none}"
 elif [ "${INSTALL_ORCHESTRATION}" = "true" ] && [ "${START_SAMPLE}" = "false" ]; then
     echo -e "  ${YELLOW}⚠ Sample agents server skipped (use --sample to enable).${NC}"
 fi
@@ -5527,7 +5769,7 @@ if [ "${OC_STARTED}" = "true" ]; then
     fi
 fi
 if [ -n "${AGENTS_PID}" ]; then
-    echo "  agents examples server: http://127.0.0.1:8080  (PID: ${AGENTS_PID})"
+    echo "  agents examples server: running (PID: ${AGENTS_PID}; addresses: the sample agent cards under orchestration-center-*/samples/agentcard)"
 fi
 if [ -n "${NGINX_PID}" ]; then
     echo "  nginx (public entry):   ${PUBLIC_ENTRY_URL}  (PID: ${NGINX_PID})"

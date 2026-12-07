@@ -40,7 +40,7 @@ Registry-center and orchestration-center are packed independently with:
 - Pre-downloaded Python wheels for **both x86_64 and aarch64**.
 - npm cache for the offline frontend build (orchestration-center only).
 
-The openan-portal release (the default web entry) is downloaded from its GitHub release, verified against a per-tag SHA256 pin and wrapped as one architecture-independent artifact. Each selected database flavor is also packed as one dual-architecture artifact. PostgreSQL is compiled from pinned official source for each architecture. MySQL uses the unchanged official minimal archive for each architecture inside an OpenAN outer transport package.
+The openan-portal release (an optional web entry, used by the offline installer when `FRONTEND_TYPE=portal` is configured; the default web entry is workflow-designer) is downloaded from its GitHub release, verified against a per-tag SHA256 pin and wrapped as one architecture-independent artifact. Each selected database flavor is also packed as one dual-architecture artifact. PostgreSQL is compiled from pinned official source for each architecture. MySQL uses the unchanged official minimal archive for each architecture inside an OpenAN outer transport package.
 
 ---
 
@@ -88,7 +88,7 @@ chmod +x pack.sh
 #          + PostgreSQL and MySQL (both database flavors)
 ```
 
-Component selection is the union of all component flags and is order-independent. `--reg-version` and `--orc-version` each select their component and pin its source tag (ADR-024). `--db` composes independently with either service component and either version flag. The portal dist is the web entry of orchestration-center: it is packed whenever `--orc` is packed, and on its own with `--portal`.
+Component selection is the union of all component flags and is order-independent. `--reg-version` and `--orc-version` each select their component and pin its source tag (ADR-024). `--db` composes independently with either service component and either version flag. The portal dist is an optional web entry for the offline installer (`FRONTEND_TYPE=portal`): it is packed whenever `--orc` is packed, and on its own with `--portal`.
 
 | Flag | Description |
 |------|-------------|
@@ -155,7 +155,7 @@ A temporary packaging venv and database build directory are created under `/tmp`
 
 The pin table in `pack.sh` is fail-closed: a tag without an entry aborts the run before anything is downloaded (the portal image build script only warns for such tags; that behaviour is deliberately not reproduced here). To pack a new release, review it (the static conclusion that the dist uses EventSource/SSE and no WebSocket is bound to this digest), add its SHA256 to `PORTAL_DIST_SHA256` and pass `--portal-version <tag>`.
 
-The portal dist is architecture-independent and is the default web entry of the offline installer. A bundle without it still installs with the workflow-designer frontend; an installation that explicitly asks for the portal refuses such a bundle (deployment contract L189).
+The portal dist is architecture-independent. The offline installer uses the workflow-designer frontend by default; set `FRONTEND_TYPE=portal` in its `config.env` to deploy the portal from this dist (deployment contract L189).
 
 ## Database Media Pins
 
@@ -273,6 +273,8 @@ mysql/
 
 `SHA256SUMS` is regenerated after every successful composable run in C-locale basename order. It covers **all retained immediate `dist/*.tar.gz` and `dist/*.tar.xz` delivery files**, including artifacts from earlier component selections; nested build outputs, sidecars, and the aggregate itself are excluded. Every retained artifact's sidecar is refreshed from the same newly computed hash. Existing unselected artifacts are not deleted. Keep `dist/` limited to intended delivery media, and do not run concurrent pack invocations against the same output directory.
 
+A run that is interrupted never damages a complete artifact: each archive is written under a temporary name ending in `.incomplete.XXXXXX` and renamed once it is complete. Such a file is not found by the installer and is not listed in `SHA256SUMS`; one left behind by an interrupted run can be deleted. After an interruption, `(cd dist && sha256sum -c SHA256SUMS)` still passes for every complete artifact.
+
 ---
 
 ## Offline Database Host Requirements
@@ -280,7 +282,7 @@ mysql/
 Offline installation performs no downloads. Before using internal DB media, provision missing prerequisites from OS installation media:
 
 - **Both flavors:** a supported x86_64 or aarch64 Linux host, `tar`, `sha256sum`, `ldd`, and sufficient disk space.
-- **MySQL:** `xz`, glibc **2.17 or newer**, and the shared libraries required by the official binaries (notably libaio, numa, and ncurses as applicable to the host package set).
+- **MySQL:** `xz`, glibc **2.17 or newer**, and the shared libraries required by the official binaries: for 8.4.0, `libaio.so.1` and `libnuma.so.1` (`mysqld`) and `libncurses.so.5` and `libtinfo.so.5` (`mysql` client). The ncurses libraries are version 5; a host with only ncurses 6 is refused. Debian 12 provides them as `libncurses5` and `libtinfo5`, which are not installed by default.
 - **PostgreSQL:** glibc at or above the per-architecture floor recorded in that architecture's `.openan-glibc-baseline` file (and printed by `pack.sh`), plus compatible readline, zlib, and OpenSSL runtime libraries. The installer rejects missing/invalid baseline metadata or an older host glibc before initialization. The PG build is dynamically linked; its package does not turn these OS libraries into static dependencies.
 
 A checksum mismatch, missing checksum file, unsupported architecture, inadequate glibc, or missing required shared library must be treated as incomplete/unusable media, not as permission to download a substitute during offline installation.
@@ -308,4 +310,4 @@ Transfer `SHA256SUMS` and every selected artifact's `.sha256` sidecar together w
 
 ## Next Steps
 
-Transfer the selected tarballs and checksum files together with the [offline-install](../offline-install/QUICKSTART.md) scripts (`install.sh`, `uninstall.sh`, `configure_llm.sh`, `config.env.example`, `templates/`) to the offline machine, then run `./install.sh`. Include `openan-portal-dist-<version>.tar.gz` for the portal web entry; without it the installer falls back to the workflow-designer build. Every consumed artifact is verified against its `.sha256` sidecar (or its `SHA256SUMS` entry) before it is unpacked; a mismatch or a missing checksum refuses the installation. Uninstall keeps SQL data, PKI, configuration, `data/` and `log/`; `./uninstall.sh --purge` removes them after typing `purge`. See [Phase 2 of the offline deployment guide](../offline-install/QUICKSTART.md#phase-2-install-on-offline-machine) for details.
+Transfer the selected tarballs and checksum files together with the [offline-install](../offline-install/QUICKSTART.md) scripts (`install.sh`, `uninstall.sh`, `configure_llm.sh`, `config.env.example`, `templates/`) to the offline machine, then run `./install.sh`. Include `openan-portal-dist-<version>.tar.gz` and set `FRONTEND_TYPE=portal` in `config.env` for the portal web entry; the default is the workflow-designer build. Every consumed artifact is verified against its `.sha256` sidecar (or its `SHA256SUMS` entry) before it is unpacked; a mismatch or a missing checksum refuses the installation. Uninstall keeps SQL data, PKI, configuration, `data/` and `log/`; `./uninstall.sh --purge` removes them after typing `purge`. See [Phase 2 of the offline deployment guide](../offline-install/QUICKSTART.md#phase-2-install-on-offline-machine) for details.

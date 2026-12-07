@@ -85,9 +85,10 @@ Usage: pack.sh [OPTIONS]
 
 Component selection is the union of all selected components and is
 order-independent. With no component flags, RC, OC, the portal and both
-databases are packed. The portal dist is the web entry of
-orchestration-center: it is packed whenever --orc is packed. Database flavors
-default to both whenever --db is used.
+databases are packed. The portal dist is the optional web entry of
+orchestration-center (used by the offline installer when
+FRONTEND_TYPE=portal is configured): it is packed whenever --orc is packed.
+Database flavors default to both whenever --db is used.
 
 Options:
   --reg                Pack registry-center (default version)
@@ -235,10 +236,10 @@ if [ "${REG_GENERAL}" = "false" ] && [ "${ORC_GENERAL}" = "false" ] \
     PACK_POSTGRESQL=true
     PACK_MYSQL=true
 fi
-# The portal dist is the web entry of orchestration-center (FRONTEND_TYPE=portal
-# by default): it is packed whenever orchestration-center is packed, and on
-# its own with --portal. Without it the offline installer falls back to
-# workflow-designer (deployment contract L189).
+# The portal dist is the optional web entry of orchestration-center
+# (FRONTEND_TYPE=portal in the offline installer, whose default is
+# workflow-designer): it is packed whenever orchestration-center is packed,
+# and on its own with --portal.
 if [ "${PORTAL_GENERAL}" = "true" ] || [ "${PORTAL_SPECIFIED}" = "true" ] || [ "${PACK_ORCHESTRATION}" = "true" ]; then
     PACK_PORTAL=true
 else
@@ -307,7 +308,7 @@ fi
 ORCHESTRATION_PKG_VERSION="${ORCHESTRATION_VERSION#v}"
 ORCHESTRATION_SOURCE_URL="${ORCHESTRATION_SOURCE_BASE}/${ORCHESTRATION_VERSION}.tar.gz"
 
-# --- openan-portal: the web entry of the offline installer ---
+# --- openan-portal: the optional web entry of the offline installer ---
 # Pinned sha256 of the release asset, per tag
 # (containerized/build/portal/build-portal-image.sh:66-70). Unlike that script
 # (161-163, warn and skip for unknown tags) a tag without an entry aborts in
@@ -357,6 +358,7 @@ declare -A PG_CC_BY_ARCH=()
 declare -A PG_TRIPLET_BY_ARCH=()
 declare -A PG_GLIBC_BY_ARCH=()
 CHECKSUM_TEMP_FILES=()
+ARCHIVE_TEMP_FILES=()
 
 # Platform tags for each architecture (newer packages like cryptography require manylinux_2_28+)
 PIP_PLATFORMS_X86_64=(
@@ -405,6 +407,16 @@ verify_sha256() {
     echo -e "  ${GREEN}✓${NC} SHA256 verified: ${description}"
 }
 
+# fetch <curl arguments> — a download with retries, as in the installers: a
+# transfer that is cut once on an unstable link succeeds on the next attempt.
+CURL_RETRY_FLAGS="--retry 3 --retry-delay 2 --retry-max-time 60 --connect-timeout 30"
+if curl --help all 2>/dev/null | grep -q -- '--retry-all-errors'; then
+    CURL_RETRY_FLAGS="${CURL_RETRY_FLAGS} --retry-all-errors"
+fi
+fetch() {
+    curl -fsSL ${CURL_RETRY_FLAGS} "$@"
+}
+
 download_verified() {
     local url="$1"
     local destination="$2"
@@ -415,7 +427,7 @@ download_verified() {
     [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || \
         fail "No SHA256 pin for ${description}; refusing to download unverified media."
     echo -e "  ${YELLOW}Downloading ${description}...${NC}"
-    if ! curl -fSL --retry 3 "$url" -o "$destination"; then
+    if ! curl -fSL --retry 3 --connect-timeout 30 "$url" -o "$destination"; then
         rm -f "$destination"
         fail "Failed to download ${description} from ${url}"
     fi
@@ -429,8 +441,26 @@ record_artifact() {
     [ -s "$artifact" ] || fail "Refusing to checksum missing or empty artifact: ${artifact}"
     (
         cd "$OUTPUT_DIR"
-        sha256sum "$artifact_name" > "${artifact_name}.sha256"
-    )
+        sha256sum "$artifact_name"
+    ) > "${artifact}.sha256.incomplete" || { rm -f "${artifact}.sha256.incomplete"; fail "Unable to checksum artifact: ${artifact}"; }
+    mv -f "${artifact}.sha256.incomplete" "${artifact}.sha256"
+}
+
+# create_archive <artifact> <tar arguments...> — write a delivery archive
+# under a temporary name and move it into place only after tar has succeeded.
+# tar writing straight to the final path replaced the complete artifact of an
+# earlier run with a truncated file whenever a run was interrupted while the
+# archive was written; the old sidecar and SHA256SUMS entry then described a
+# file that no longer existed. The temporary name ends in neither .tar.gz nor
+# .tar.xz, so it is neither found by the installer nor listed in SHA256SUMS.
+create_archive() {
+    local artifact="$1" archive_tmp
+    shift
+    archive_tmp="$(mktemp "${artifact}.incomplete.XXXXXX")" || return 1
+    ARCHIVE_TEMP_FILES+=("${archive_tmp}")
+    tar "$@" -f "$archive_tmp" || return 1
+    chmod "$(umask -S)" "$archive_tmp"
+    mv -f "$archive_tmp" "$artifact"
 }
 
 # =============================================================================
@@ -484,7 +514,7 @@ pack_registry() {
     echo -e "${YELLOW}Downloading project source ${REGISTRY_VERSION}...${NC}"
     local tmp_tar
     tmp_tar=$(mktemp /tmp/registry-center-source-XXXXXX.tar.gz)
-    if ! curl -fsSL "${REGISTRY_SOURCE_URL}" -o "${tmp_tar}"; then
+    if ! fetch "${REGISTRY_SOURCE_URL}" -o "${tmp_tar}"; then
         echo -e "${RED}Error: Failed to download registry-center source ${REGISTRY_VERSION} from:${NC}"
         echo -e "${RED}  ${REGISTRY_SOURCE_URL}${NC}"
         rm -f "${tmp_tar}"
@@ -572,9 +602,9 @@ configure_llm.sh into one directory; verify before installing with
 "(cd dist && sha256sum -c SHA256SUMS)"):
   registry-center-<version>-linux.tar.gz        this package
   orchestration-center-<version>-linux.tar.gz   orchestration-center
-  openan-portal-dist-<version>.tar.gz           web entry; without it the
-                                               installer falls back to
-                                               workflow-designer
+  openan-portal-dist-<version>.tar.gz           portal web entry (only consumed with
+                                               FRONTEND_TYPE=portal in the offline
+                                               config.env)
   openan-db-postgresql15-<version>-linux.tar.gz bundled PostgreSQL 15
   openan-db-mysql8.4-<version>-linux-minimal.tar.xz
                                                bundled MySQL 8.4
@@ -598,7 +628,7 @@ EOF
     # Create tarball
     echo -e "${YELLOW}Creating archive...${NC}"
     mkdir -p "$OUTPUT_DIR"
-    tar -czf "${OUTPUT_DIR}/${pkg_name}.tar.gz" -C "${OUTPUT_DIR}/build" "$pkg_name"
+    create_archive "${OUTPUT_DIR}/${pkg_name}.tar.gz" -cz -C "${OUTPUT_DIR}/build" "$pkg_name"
     record_artifact "${OUTPUT_DIR}/${pkg_name}.tar.gz"
 
     # Cleanup build directory
@@ -632,7 +662,7 @@ pack_orchestration() {
     echo -e "${YELLOW}Downloading project source ${ORCHESTRATION_VERSION}...${NC}"
     local tmp_tar
     tmp_tar=$(mktemp /tmp/orchestration-center-source-XXXXXX.tar.gz)
-    if ! curl -fsSL "${ORCHESTRATION_SOURCE_URL}" -o "${tmp_tar}"; then
+    if ! fetch "${ORCHESTRATION_SOURCE_URL}" -o "${tmp_tar}"; then
         echo -e "${RED}Error: Failed to download orchestration-center source ${ORCHESTRATION_VERSION} from:${NC}"
         echo -e "${RED}  ${ORCHESTRATION_SOURCE_URL}${NC}"
         rm -f "${tmp_tar}"
@@ -759,9 +789,9 @@ configure_llm.sh into one directory; verify before installing with
 "(cd dist && sha256sum -c SHA256SUMS)"):
   orchestration-center-<version>-linux.tar.gz   this package
   registry-center-<version>-linux.tar.gz        registry-center
-  openan-portal-dist-<version>.tar.gz           web entry; without it the
-                                               installer falls back to the
-                                               workflow-designer build above
+  openan-portal-dist-<version>.tar.gz           portal web entry (only consumed with
+                                               FRONTEND_TYPE=portal in the offline
+                                               config.env)
   openan-db-postgresql15-<version>-linux.tar.gz bundled PostgreSQL 15
   openan-db-mysql8.4-<version>-linux-minimal.tar.xz
                                                bundled MySQL 8.4
@@ -792,7 +822,7 @@ EOF
     # Create the tarball
     echo -e "${YELLOW}Creating tarball...${NC}"
     mkdir -p "$OUTPUT_DIR"
-    tar -czf "${OUTPUT_DIR}/${pkg_name}.tar.gz" -C "${OUTPUT_DIR}/build" "$pkg_name"
+    create_archive "${OUTPUT_DIR}/${pkg_name}.tar.gz" -cz -C "${OUTPUT_DIR}/build" "$pkg_name"
     record_artifact "${OUTPUT_DIR}/${pkg_name}.tar.gz"
 
     # Cleanup build directory
@@ -805,7 +835,7 @@ EOF
 }
 
 # =============================================================================
-# Pack the openan-portal release (web entry of the offline installer)
+# Pack the openan-portal release (optional web entry of the offline installer)
 # The GitHub release archive carries index.html, assets/ and plugins/ at its
 # root (containerized/build/portal/build-portal-image.sh:175-180). It is
 # wrapped into one top-level directory so that the offline installer's
@@ -831,7 +861,7 @@ pack_portal() {
     [ -f "$build_dir/index.html" ] || fail "openan-portal ${PORTAL_VERSION} release has no index.html."
     [ -d "$build_dir/plugins" ] || fail "openan-portal ${PORTAL_VERSION} release has no plugins/."
     [ -d "$build_dir/assets" ] || fail "openan-portal ${PORTAL_VERSION} release has no assets/."
-    tar -czf "$artifact" -C "${OUTPUT_DIR}/build" "$pkg_name"
+    create_archive "$artifact" -cz -C "${OUTPUT_DIR}/build" "$pkg_name"
     record_artifact "$artifact"
     rm -rf "$build_dir"
 
@@ -1000,6 +1030,12 @@ build_postgresql_arch() {
         env "${configure_env[@]}" ./configure "${configure_args[@]}"
         make -j"$PG_JOBS"
         make install
+        # PostgreSQL's "make install" runs zic to install the timezone data
+        # but never installs the zic program itself (src/timezone/Makefile in
+        # every supported release). Install the built one: the media carries
+        # it, and the cross-build of the other architecture needs the native
+        # one at <package>/postgresql/<native arch>/bin/zic.
+        install -m 755 src/timezone/zic "${install_dir}/bin/zic"
     )
 
     for binary in postgres initdb pg_ctl psql zic; do
@@ -1032,7 +1068,7 @@ pack_postgresql() {
 
     # The archive root is postgresql/<arch>/, the layout consumed by
     # offline-install/install.sh when it selects the target architecture.
-    tar -czf "$artifact" -C "$package_dir" postgresql
+    create_archive "$artifact" -cz -C "$package_dir" postgresql
     record_artifact "$artifact"
     echo -e "  ${GREEN}✓${NC} Tarball created: ${artifact}"
     echo ""
@@ -1081,7 +1117,7 @@ pack_mysql() {
         done
     done
 
-    tar -cJf "$artifact" -C "$package_dir" mysql
+    create_archive "$artifact" -cJ -C "$package_dir" mysql
     record_artifact "$artifact"
     echo -e "  ${GREEN}✓${NC} Outer dual-architecture tarball created: ${artifact}"
     echo -e "  ${GREEN}✓${NC} Inner official archives unchanged; minimum glibc: ${MYSQL_GLIBC_BASELINE}"
@@ -1240,6 +1276,9 @@ cleanup() {
     if [ "${#CHECKSUM_TEMP_FILES[@]}" -gt 0 ]; then
         rm -f "${CHECKSUM_TEMP_FILES[@]}" || true
     fi
+    if [ "${#ARCHIVE_TEMP_FILES[@]}" -gt 0 ]; then
+        rm -f "${ARCHIVE_TEMP_FILES[@]}" || true
+    fi
 }
 trap cleanup EXIT
 
@@ -1336,8 +1375,8 @@ echo "  2. Copy the selected tarball(s), their .sha256 sidecars (or SHA256SUMS) 
 echo "     offline-install scripts (install.sh, uninstall.sh, configure_llm.sh, config.env.example,"
 echo "     templates/) to the offline machine (USB, SCP, etc.)"
 echo "  3. Install:  ./install.sh        (every consumed artifact is verified before it is unpacked)"
-echo "     Web entry: include openan-portal-dist-<version>.tar.gz for the portal; without it"
-echo "     the installer falls back to the workflow-designer build."
+echo "     Web entry: the default is the workflow-designer build; include openan-portal-dist-<version>.tar.gz"
+echo "     and set FRONTEND_TYPE=portal in config.env for the portal web entry."
 echo "     Uninstall: ./uninstall.sh keeps data; ./uninstall.sh --purge removes it after typing \"purge\"."
 echo ""
 echo -e "${BLUE}========================================${NC}"

@@ -184,9 +184,25 @@ state_get() {
 
 # Operator files consumed by the installation, for the purge level. Without a
 # record (older installations) the default locations beside install.sh apply.
+# purge_canonical_path <absolute path> — the same path without "." components.
+# install.sh records its default credential file as "<install dir>/./integration_credentials.conf";
+# purge_path_valid refuses "." components, so without this step --purge left the
+# credential file behind. ".." components are kept and still refused there.
+purge_canonical_path() {
+    local path="$1" part out="" _canonical_parts=()
+    case "${path}" in /*) ;; *) printf '%s\n' "${path}"; return 0 ;; esac
+    IFS=/ read -r -a _canonical_parts <<< "${path#/}"
+    for part in "${_canonical_parts[@]}"; do
+        [ "${part}" = "." ] && continue
+        out="${out}/${part}"
+    done
+    printf '%s\n' "${out}"
+}
+
 CONFIG_FILE_RECORDED="$(state_get CONFIG_FILE)"
 [ -n "${CONFIG_FILE_RECORDED}" ] || CONFIG_FILE_RECORDED="${WORK_DIR}/config.env"
-CREDENTIAL_FILE_RECORDED="$(state_get REGISTRY_CREDENTIAL_FILE)"
+CONFIG_FILE_RECORDED="$(purge_canonical_path "${CONFIG_FILE_RECORDED}")"
+CREDENTIAL_FILE_RECORDED="$(purge_canonical_path "$(state_get REGISTRY_CREDENTIAL_FILE)")"
 [ -n "${CREDENTIAL_FILE_RECORDED}" ] || CREDENTIAL_FILE_RECORDED="${WORK_DIR}/integration_credentials.conf"
 
 # =============================================================================
@@ -491,7 +507,7 @@ fi
 
 SCAN_NGINX=""
 if pgrep -x nginx >/dev/null 2>&1; then
-    SCAN_NGINX="  stop nginx process\n"
+    SCAN_NGINX="  reload nginx (it keeps serving the other sites of this host)\n"
 fi
 if [ -f "${NGINX_CONF_DEST}" ]; then
     SCAN_NGINX="${SCAN_NGINX}  delete ${NGINX_CONF_DEST}\n"
@@ -593,10 +609,10 @@ if [ "${FORCE}" = "false" ]; then
         printf "%b" "${SCAN_DB}"
     fi
     if [ -n "${SCAN_NGINX}" ]; then
-        echo "Nginx to stop/clean:"
+        echo "Nginx to clean:"
         printf "%b" "${SCAN_NGINX}"
     else
-        echo -e "Nginx to stop/clean: ${YELLOW}(none detected)${NC}"
+        echo -e "Nginx to clean: ${YELLOW}(none detected)${NC}"
     fi
     echo ""
     if [ -n "${SCAN_DIRS}" ]; then
@@ -623,6 +639,11 @@ if [ "${FORCE}" = "false" ]; then
             ;;
         *)
             echo -e "${YELLOW}[CANCEL] Uninstallation aborted.${NC}"
+            # Without --force the first confirmation cannot be answered
+            # without a terminal. A requested --purge that did not run is not
+            # a successful uninstall, whichever confirmation stopped it: an
+            # unattended caller must be able to tell.
+            [ "${PURGE}" = "true" ] && exit 1
             exit 0
             ;;
     esac
@@ -650,7 +671,9 @@ if [ "${PURGE}" = "true" ] && [ "${#PURGE_PATHS[@]}" -gt 0 ]; then
     read -r -p 'Type "purge" to continue (anything else aborts; nothing has been removed yet): ' PURGE_CONFIRM < /dev/tty || PURGE_CONFIRM=""
     if [ "${PURGE_CONFIRM}" != "purge" ]; then
         echo -e "${YELLOW}[CANCEL] Purge was not confirmed. Uninstallation aborted; nothing has been removed.${NC}"
-        exit 0
+        # A requested --purge that did not run is not a successful uninstall:
+        # an unattended caller must be able to tell.
+        exit 1
     fi
     echo ""
 elif [ "${PURGE}" = "true" ]; then
@@ -715,59 +738,30 @@ stop_offline_database
 echo ""
 
 # =============================================================================
-# Step 2: Stop nginx (three-level fallback)
+# Step 2: nginx keeps running
 # =============================================================================
 echo -e "${BLUE}========================================${NC}"
-echo -e "${YELLOW} Step 2: Stopping nginx${NC}"
+echo -e "${YELLOW} Step 2: Checking nginx${NC}"
 echo -e "${BLUE}========================================${NC}"
 
-NGINX_STOPPED=false
-
-if command -v systemctl >/dev/null 2>&1 && systemctl is-active nginx >/dev/null 2>&1; then
-    echo -e "  ${YELLOW}[TRY] systemctl stop nginx...${NC}"
-    if run_sudo systemctl stop nginx 2>/dev/null; then
-        NGINX_STOPPED=true
-        echo -e "  ${GREEN}✓${NC} nginx stopped via systemctl."
-    fi
-fi
-
-if [ "${NGINX_STOPPED}" = "false" ]; then
-    nginx_bin=""
-    if command -v nginx >/dev/null 2>&1; then
-        nginx_bin="nginx"
-    elif [ -x /usr/sbin/nginx ]; then
-        nginx_bin="/usr/sbin/nginx"
-    elif [ -x /sbin/nginx ]; then
-        nginx_bin="/sbin/nginx"
-    fi
-    if [ -n "${nginx_bin}" ]; then
-        echo -e "  ${YELLOW}[TRY] ${nginx_bin} -s stop...${NC}"
-        run_sudo "${nginx_bin}" -s stop 2>/dev/null && NGINX_STOPPED=true || true
-        sleep 1
-    fi
-fi
-
-if [ "${NGINX_STOPPED}" = "false" ]; then
-    if pgrep -x nginx >/dev/null 2>&1; then
-        echo -e "  ${YELLOW}[TRY] pkill nginx...${NC}"
-        run_sudo pkill -x nginx 2>/dev/null || true
-        sleep 1
-        if ! pgrep -x nginx >/dev/null 2>&1; then
-            NGINX_STOPPED=true
-            echo -e "  ${GREEN}✓${NC} nginx killed via pkill."
-        fi
-    fi
-fi
-
-if [ "${NGINX_STOPPED}" = "false" ]; then
-    if ! pgrep -x nginx >/dev/null 2>&1; then
-        echo -e "  ${YELLOW}⚠ nginx is not running.${NC}"
-    else
-        echo -e "  ${YELLOW}⚠ Failed to stop nginx. It may be managed by a different init system.${NC}"
-        echo "         Please stop it manually: sudo systemctl stop nginx  (or: sudo nginx -s stop)"
-    fi
+# nginx is shared with the other sites of the host and is not stopped: the
+# OpenAN entry is removed in Step 3 and a running nginx is reloaded there, so
+# the other sites keep being served. nginx is left as it is when it was not
+# running before the uninstall.
+NGINX_WAS_ACTIVE=false
+if pgrep -x nginx >/dev/null 2>&1; then
+    NGINX_WAS_ACTIVE=true
+    echo -e "  ${GREEN}✓${NC} nginx is running; it is reloaded once the OpenAN entry is removed."
 else
-    echo -e "  ${GREEN}✓${NC} nginx stopped."
+    echo -e "  ${YELLOW}⚠${NC} nginx is not running; it is left as it is."
+fi
+NGINX_BIN=""
+if command -v nginx >/dev/null 2>&1; then
+    NGINX_BIN="nginx"
+elif [ -x /usr/sbin/nginx ]; then
+    NGINX_BIN="/usr/sbin/nginx"
+elif [ -x /sbin/nginx ]; then
+    NGINX_BIN="/sbin/nginx"
 fi
 
 echo ""
@@ -821,6 +815,37 @@ if [ -e "${NGINX_DEFAULT_BACKUP}" ]; then
         echo -e "  ${GREEN}✓${NC} Restored the nginx default site from ${NGINX_DEFAULT_BACKUP}."
     else
         echo -e "  ${YELLOW}⚠ Could not restore ${NGINX_DEFAULT_SITE}; restore it manually from ${NGINX_DEFAULT_BACKUP}.${NC}"
+    fi
+fi
+
+# Reload a running nginx so that it drops the OpenAN entry and keeps serving
+# the other sites of the host. nginx is not stopped here: a host often shares
+# it with other sites, and stopping it took them down until someone restarted
+# nginx by hand. When the remaining configuration is invalid, nginx is left
+# running with what it loaded and the operator is told: it still serves the
+# other sites, and a restart would fail until the configuration is repaired.
+NGINX_OUTCOME="not running before the uninstall; left as it is"
+if [ "${NGINX_WAS_ACTIVE}" = "true" ]; then
+    if [ -n "${NGINX_BIN}" ] && run_sudo "${NGINX_BIN}" -t >/dev/null 2>&1; then
+        NGINX_RELOADED=false
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active nginx >/dev/null 2>&1; then
+            run_sudo systemctl reload nginx >/dev/null 2>&1 && NGINX_RELOADED=true
+        elif pgrep -x nginx >/dev/null 2>&1; then
+            run_sudo "${NGINX_BIN}" -s reload >/dev/null 2>&1 && NGINX_RELOADED=true
+        fi
+        if [ "${NGINX_RELOADED}" = "true" ]; then
+            NGINX_OUTCOME="reloaded; the other sites of this host keep being served"
+            echo -e "  ${GREEN}✓${NC} nginx reloaded: the OpenAN entry is gone and the other sites of this host are still served."
+        else
+            NGINX_OUTCOME="running with the OpenAN entry until nginx is reloaded"
+            echo -e "  ${YELLOW}⚠ Could not reload nginx; it still serves the removed entry until it is reloaded.${NC}"
+            echo "         Reload it manually: sudo nginx -t && sudo systemctl reload nginx"
+        fi
+    else
+        NGINX_OUTCOME="running; the remaining nginx configuration is invalid and nginx was not reloaded"
+        echo -e "  ${YELLOW}⚠ The nginx configuration that remains does not pass validation; nginx was not reloaded and keeps its loaded configuration.${NC}"
+        if [ -n "${NGINX_BIN}" ]; then run_sudo "${NGINX_BIN}" -t 2>&1 | sed 's/^/         /'; fi
+        echo "         nginx still serves the other sites of this host, but it will not start again until the configuration is repaired."
     fi
 fi
 
@@ -919,7 +944,7 @@ if [ "${PURGE}" = "true" ]; then
 else
     echo "   - systemd units disabled and stopped"
 fi
-echo "   - nginx process"
+echo "   - the OpenAN entry of nginx (${NGINX_OUTCOME})"
 echo "   - nginx config: ${NGINX_CONF_DEST}"
 echo "   - static web entry: ${NGINX_WEBROOT}/"
 if [ -n "${SCAN_DB}" ]; then
