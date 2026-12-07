@@ -25,7 +25,7 @@ openan-installation/
 
 ### 1. Clustered Containerized Installation (Kubernetes)
 
-Helm deployment with explicit database, protocol, credentials and certificate settings. OC remains single-replica until shared sessions are implemented. Read [the deployment contract](containerized/TRANSPORT_DEPLOYMENT.md) before upgrading; this chart requires matching newly built service images.
+Helm deployment with explicit database, protocol, credentials and certificate settings. OC remains single-replica until shared sessions are implemented. Read [the deployment contract](docs/en/TRANSPORT_DEPLOYMENT.md) before upgrading; this chart requires matching newly built service images.
 
 ```bash
 git clone https://github.com/project-openan/openan-installation.git
@@ -61,9 +61,12 @@ cd binary/one-click
 ```
 
 **Features:**
-- Downloads and starts all services locally (PostgreSQL, Registry, Orchestration, Frontend)
+- Downloads and starts all services locally (PostgreSQL or MySQL, Registry, Orchestration, web entry in nginx)
 - Automatic dependency setup (Python venvs, Node.js)
-- Modular component selection (Registry Center, Orchestration Center, Workflow Designer in nginx)
+- Web entry: the SHA256-pinned openan-portal release, or the Workflow Designer build as fallback
+- Modular component selection (Registry Center, Orchestration Center)
+- Two-level uninstall: `./uninstall.sh` keeps SQL data, PKI, configuration and logs; `./uninstall.sh --purge` removes them after a second confirmation
+- Deployment only, no upgrade; re-running `install.sh` reuses the kept data
 - Historical flow only; current service compatibility is not certified
 
 ## Uninstall
@@ -86,8 +89,11 @@ kubectl delete namespace openan
 
 ```bash
 cd binary/one-click
-./uninstall.sh
+./uninstall.sh              # removes the application, keeps data
+./uninstall.sh --purge      # also removes SQL data, PKI, configuration and logs (asks for "purge")
 ```
+
+The offline binary installer (`binary/offline-install/`) has the same two levels.
 
 The single-host [offline Compose installer](containerized/offline-install-compose/README.md) supports internal/external MySQL or PostgreSQL, independent public/backend HTTP/HTTPS, explicit credentials and readonly PKI/model mounts. It deploys one instance per application, not an HA cluster. The legacy independent offline Kubernetes build/install paths are blocked until they reuse and validate the maintained chart.
 
@@ -103,3 +109,4 @@ The single-host [offline Compose installer](containerized/offline-install-compos
 - [Offline Installation (Kubernetes)](./containerized/offline-install/README.md) - Offline Kubernetes deployment
 - [Offline Installation (Docker Compose)](./containerized/offline-install-compose/README.md) - Offline single-host deployment
 - [Binary Installation](./binary/one-click/QUICKSTART.md) - Binary installation details
+- [Binary Offline Installation](./binary/offline-install/QUICKSTART.md) - Air-gapped binary installation ([package builder](./binary/build/QUICKSTART.md))

@@ -19,8 +19,11 @@
 
 # =============================================================================
 # Standalone LLM configuration script (offline_pack version)
-# Updates model, url, and api_key in llm_config.json for registry-center
-# and/or orchestration-center.
+# Configures the chat model for registry-center and/or orchestration-center:
+#   - chat.model / chat.url  -> the service's managed etc/config/models.yaml
+#   - api_key                -> LLM_CHAT_API_KEY in the service's private
+#                               runtime env (etc/conf/openan-runtime.env)
+# (the legacy common/config/llm_config.json is no longer read by the services)
 #
 # Adapted from one-click configure_llm.sh with Glob-based directory detection
 # to handle versioned directory names (e.g. registry-center-1.0.0-linux/).
@@ -59,7 +62,10 @@ print_usage() {
     cat << 'USAGE_EOF'
 Usage: configure_llm.sh [OPTIONS]
 
-Update LLM configuration (model, url, api_key) in llm_config.json.
+Configure the chat LLM (model, url, api_key) for registry-center and/or
+orchestration-center. model/url are written to the service's etc/config/
+models.yaml; the api_key is written as LLM_CHAT_API_KEY to the service's
+private runtime env (etc/conf/openan-runtime.env), never into models.yaml.
 Supports interactive mode (auto-triggered when parameters are missing) and
 non-interactive mode (all parameters provided via flags).
 
@@ -172,37 +178,41 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # =============================================================================
-# Step 0: Pre-check target config files
+# Step 0: Pre-check target files
 # Uses Glob patterns to find versioned project directories (e.g.
-# registry-center-1.0.0-linux/) instead of fixed paths.
+# registry-center-1.0.0-linux/) instead of fixed paths, and verifies the
+# managed models.yaml and private runtime env of each requested project before
+# asking for input. Projects whose files are missing (not installed, or
+# installed by an older installer that still wrote llm_config.json) are skipped.
 # =============================================================================
 REG_CONFIG=""
-for f in "${SCRIPT_DIR}"/registry-center-*/common/config/llm_config.json; do
+for f in "${SCRIPT_DIR}"/registry-center-*/etc/config/models.yaml; do
     [ -f "$f" ] && REG_CONFIG="$f" && break
 done
 
 ORC_CONFIG=""
-for f in "${SCRIPT_DIR}"/orchestration-center-*/common/config/llm_config.json; do
+for f in "${SCRIPT_DIR}"/orchestration-center-*/etc/config/models.yaml; do
     [ -f "$f" ] && ORC_CONFIG="$f" && break
 done
 
-if [ "${DO_REGISTRY}" = "true" ] && [ -z "${REG_CONFIG}" ]; then
-    echo "[WARN] registry-center-*/common/config/llm_config.json not found, skipping."
-    echo "       (Is the corresponding project installed?)"
+if [ "${DO_REGISTRY}" = "true" ] && { [ -z "${REG_CONFIG}" ] || [ ! -f "${REG_CONFIG%/etc/config/models.yaml}/etc/conf/openan-runtime.env" ]; }; then
+    echo "[WARN] registry-center-*/etc/config/models.yaml (or its openan-runtime.env) not found, skipping."
+    echo "       (Is the corresponding project installed? Re-run install.sh to render both files.)"
     DO_REGISTRY=false
 fi
 
-if [ "${DO_ORCHESTRATION}" = "true" ] && [ -z "${ORC_CONFIG}" ]; then
-    echo "[WARN] orchestration-center-*/common/config/llm_config.json not found, skipping."
-    echo "       (Is the corresponding project installed?)"
+if [ "${DO_ORCHESTRATION}" = "true" ] && { [ -z "${ORC_CONFIG}" ] || [ ! -f "${ORC_CONFIG%/etc/config/models.yaml}/etc/conf/openan-runtime.env" ]; }; then
+    echo "[WARN] orchestration-center-*/etc/config/models.yaml (or its openan-runtime.env) not found, skipping."
+    echo "       (Is the corresponding project installed? Re-run install.sh to render both files.)"
     DO_ORCHESTRATION=false
 fi
 
 if [ "${DO_REGISTRY}" = "false" ] && [ "${DO_ORCHESTRATION}" = "false" ]; then
     echo ""
-    echo "[ERROR] No target llm_config.json files found."
-    echo "        Neither registry-center nor orchestration-center appears to be installed."
-    echo "        Please install the projects first, then run configure_llm.sh again."
+    echo "[ERROR] No target installation found."
+    echo "        Neither registry-center nor orchestration-center has the etc/config/models.yaml and"
+    echo "        etc/conf/openan-runtime.env rendered by install.sh. Install the projects first,"
+    echo "        then run configure_llm.sh again."
     exit 1
 fi
 
@@ -305,65 +315,226 @@ mask_key() {
 }
 
 # =============================================================================
-# Function: write_config — update a single llm_config.json file.
+# Function: write_config ? point one service's chat model at <model>/<url> and
+# store the API key in that service's private runtime env.
+# Args: models_yaml_path, model, url, api_key
+# The runtime env is derived from the models.yaml location:
+#   <service>/etc/config/models.yaml  ->  <service>/etc/conf/openan-runtime.env
+# Returns 0 on success, 1 on failure.
 # =============================================================================
 write_config() {
     local config_path="$1"
     local model="$2"
     local url="$3"
     local api_key="$4"
+    local runtime_env
 
+    # Defense-in-depth: Step 0 pre-check should have already caught missing
+    # files, but keep this check in case write_config is called directly.
     if [ ! -f "${config_path}" ]; then
         echo "[WARN] ${config_path} not found, skipping."
         echo "       (Is the corresponding project installed?)"
         return 1
     fi
+    runtime_env="${config_path%/etc/config/models.yaml}/etc/conf/openan-runtime.env"
+    if [ ! -f "${runtime_env}" ]; then
+        echo "[ERROR] ${runtime_env} is missing; re-run install.sh to render the private runtime env." >&2
+        return 1
+    fi
 
-    echo "[CONFIG] Updating ${config_path}..."
+    echo "[CONFIG] Updating ${config_path}"
+    echo "         and LLM_CHAT_API_KEY in ${runtime_env}..."
 
+    # Use inline env vars so Python can read them safely (avoids shell
+    # escaping issues with special characters in command-line arguments).
     if LLM_WRITE_MODEL="${model}" \
        LLM_WRITE_URL="${url}" \
        LLM_WRITE_API_KEY="${api_key}" \
-       "${PYTHON_CMD}" -c "
-import json, os, sys
+       "${PYTHON_CMD}" - "${config_path}" "${runtime_env}" <<'PY'
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
 
-config_path = sys.argv[1]
-api_key = os.environ.get('LLM_WRITE_API_KEY', '')
-model = os.environ.get('LLM_WRITE_MODEL', '')
-url = os.environ.get('LLM_WRITE_URL', '')
+import yaml
 
+models_path, runtime_path = Path(sys.argv[1]), Path(sys.argv[2])
+api_key = os.environ.get("LLM_WRITE_API_KEY", "")
+model = os.environ.get("LLM_WRITE_MODEL", "")
+url = os.environ.get("LLM_WRITE_URL", "")
+KEY_NAME = "LLM_CHAT_API_KEY"
+
+
+def fail(message):
+    print(f"  [ERROR] {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def atomic_write(path, content):
+    # Private permissions at creation, not after a world-readable write.
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            os.chmod(temporary, 0o600)
+            stream.write(content)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def scalar(value):
+    # A JSON string is a valid YAML double-quoted scalar.
+    return json.dumps(value)
+
+
+# Same local rules as common/llm/config/model_sources.py.
+if not model.strip():
+    fail("model must be a non-empty string")
+parsed = urlsplit(url)
+if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+    fail("url must be an http:// or https:// URL without embedded credentials")
+# openan-runtime.env holds KEY=VALUE lines without quoting (systemd EnvironmentFile subset).
+if not api_key.isascii() or not api_key.isprintable() or re.search(r"""[#"%'\\]""", api_key):
+    fail("the API key contains whitespace, '#', '%', quotes or a backslash and cannot be stored in openan-runtime.env")
+
+lines = models_path.read_text(encoding="utf-8").split("\n")
 try:
-    with open(config_path, 'r', encoding='utf-8') as f:
-        config = json.load(f)
-except json.JSONDecodeError as e:
-    print(f'  [ERROR] Invalid JSON in {config_path}: {e}', file=sys.stderr)
-    sys.exit(1)
-except FileNotFoundError:
-    print(f'  [ERROR] File not found: {config_path}', file=sys.stderr)
-    sys.exit(1)
+    document = yaml.safe_load("\n".join(lines))
+except yaml.YAMLError as exc:
+    fail(f"{models_path} is not valid YAML ({type(exc).__name__})")
+if not isinstance(document, dict) or set(document) != {"models"}:
+    fail(f"{models_path}: expected a single top-level 'models' mapping")
+if document["models"] is None:
+    document["models"] = {}        # "models:" with every entry commented out
+elif not isinstance(document["models"], dict):
+    fail(f"{models_path}: 'models' must be a mapping")
+chat = document["models"].get("chat")
 
-if 'chat' not in config:
-    print(f'  [ERROR] Missing \"chat\" key in {config_path}', file=sys.stderr)
-    sys.exit(1)
 
-config['chat']['model'] = model
-config['chat']['url'] = url
-if api_key:
-    config['chat']['api_key'] = api_key
+def indent_of(line):
+    return len(line) - len(line.lstrip(" "))
 
-with open(config_path, 'w', encoding='utf-8') as f:
-    json.dump(config, f, indent=2, ensure_ascii=False)
-    f.write('\n')
 
-written_key = config.get('chat', {}).get('api_key', '(missing)')
-if written_key and len(written_key) > 8:
-    display = written_key[:4] + '...' + written_key[-4:]
+def active_child(bounds, name, depth):
+    # First uncommented "name:" line at exactly `depth` spaces.
+    for index in bounds:
+        if indent_of(lines[index]) == depth and re.fullmatch(r"\s*%s\s*:.*" % re.escape(name), lines[index]):
+            return index
+    return None
+
+
+def child_indent(bounds, fallback):
+    indents = [indent_of(lines[i]) for i in bounds
+               if lines[i].strip() and not lines[i].lstrip().startswith("#")]
+    return min(indents) if indents else fallback
+
+
+# Locate the active block-style "models:" / "chat:" lines. A flow-style file
+# falls back to a YAML round trip, which drops comments.
+models_index = next((i for i, line in enumerate(lines) if re.fullmatch(r"models\s*:.*", line)), None)
+block_edit = models_index is not None and lines[models_index].rstrip().endswith(":")
+if block_edit:
+    following = next((i for i in range(models_index + 1, len(lines))
+                      if lines[i].strip() and not lines[i].lstrip().startswith("#") and indent_of(lines[i]) == 0), len(lines))
+    chat_index = next((i for i in range(models_index + 1, following)
+                       if re.fullmatch(r"\s+chat\s*:.*", lines[i])), None)
+    block_edit = chat_index is None or re.sub(r"\s+#.*$", "", lines[chat_index]).rstrip().endswith(":")
+if block_edit and chat is not None and not isinstance(chat, dict):
+    fail(f"{models_path}: 'chat' must be a mapping")
+
+if block_edit:
+    if chat_index is None:
+        # Insert a new chat entry right under "models:".
+        entry_indent = child_indent(range(models_index + 1, following), 2)
+        chat_index = models_index + 1
+        lines[chat_index:chat_index] = [" " * entry_indent + "chat:", " " * (entry_indent + 2) + "provider: openai_compatible"]
+    lines[chat_index] = re.sub(r"\s+#.*$", "", lines[chat_index])
+    chat_indent = indent_of(lines[chat_index])
+    end = next((i for i in range(chat_index + 1, len(lines))
+                if lines[i].strip() and not lines[i].lstrip().startswith("#") and indent_of(lines[i]) <= chat_indent), len(lines))
+    depth = child_indent(range(chat_index + 1, end), chat_indent + 2)
+    for name, value in reversed((("model", model), ("url", url), ("api_key_env", KEY_NAME))):
+        index = active_child(range(chat_index + 1, end), name, depth)
+        if index is not None:
+            lines[index] = f"{' ' * depth}{name}: {scalar(value)}"
+        else:
+            end += 1
+            lines.insert(chat_index + 1, f"{' ' * depth}{name}: {scalar(value)}")
+    content = "\n".join(lines)
 else:
-    display = '***'
-print(f'  chat.model    = {model}')
-print(f'  chat.url      = {url}')
-print(f'  chat.api_key  = {display}')
-" "${config_path}" 2>&1; then
+    if chat is not None and not isinstance(chat, dict):
+        fail(f"{models_path}: 'chat' must be a mapping")
+    document["models"]["chat"] = {**(chat or {}), "model": model, "url": url, "api_key_env": KEY_NAME}
+    content = yaml.safe_dump(document, sort_keys=False)
+    print("  [INFO] models.yaml is not block style; rewritten without comments.")
+
+# The runtime env is installer-rendered KEY=VALUE without quotes.
+runtime_lines = runtime_path.read_text(encoding="utf-8").split("\n")
+output, seen = [], False
+for line in runtime_lines:
+    if line.startswith(KEY_NAME + "="):
+        if seen:
+            fail(f"{runtime_path}: duplicate {KEY_NAME}")
+        seen, line = True, f"{KEY_NAME}={api_key}"
+    output.append(line)
+if not seen:
+    while output and output[-1] == "":
+        output.pop()
+    output += [f"{KEY_NAME}={api_key}", ""]
+
+# Never leave a file the service would reject: check the result before writing it.
+result = yaml.safe_load(content)
+written = result["models"]["chat"]
+if (written.get("model"), written.get("url"), written.get("api_key_env")) != (model, url, KEY_NAME):
+    fail(f"{models_path}: the chat entry could not be updated unambiguously; edit it by hand")
+atomic_write(runtime_path, "\n".join(output))
+atomic_write(models_path, content)
+
+# The bundled sample agents (--sample) do not read models.yaml: their host-side
+# model calls take A2AT_LLM_* from the service's own .env file (README, "Host
+# Agent Runtime"). Keep that file in step with the chat model, so that the
+# examples can run after this configuration; other keys in the file stay.
+dotenv_path = models_path.parents[2] / ".env"
+if dotenv_path.parent.name.startswith("orchestration-center"):
+    base_url = url[: -len("/chat/completions")] if url.endswith("/chat/completions") else url
+    entries = {"A2AT_LLM_PROVIDER": "openai", "A2AT_LLM_MODEL": model,
+               "A2AT_LLM_API_KEY": api_key, "A2AT_LLM_BASE_URL": base_url}
+    # A .env line is KEY=VALUE: a value with whitespace, '#', a quote or a
+    # backslash would not read back as written.
+    if any(not v or not v.isascii() or re.search(r"""[#"'\s\\]""", v) for v in entries.values()):
+        print(f"  [WARN] {dotenv_path} not updated: a value cannot be written as a .env line;"
+              " the sample agents (--sample) keep their current A2AT_LLM_* settings.")
+    else:
+        existing = dotenv_path.read_text(encoding="utf-8").split("\n") if dotenv_path.is_file() else []
+        output, seen = [], set()
+        for line in existing:
+            name = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else None
+            if name in entries:
+                if name in seen:
+                    continue
+                seen.add(name)
+                line = f"{name}={entries[name]}"
+            output.append(line)
+        if output and output[-1].strip():
+            output.append("")
+        output += [f"{name}={value}" for name, value in entries.items() if name not in seen]
+        atomic_write(dotenv_path, "\n".join(output))
+        print(f"  A2AT_LLM_*   = the same model and key, in {dotenv_path} (for the sample agents, --sample)")
+
+# Report what was written for verification
+display = (api_key[:4] + "..." + api_key[-4:]) if len(api_key) > 8 else "***"
+print(f"  chat.model    = {model}")
+print(f"  chat.url      = {url}")
+print(f"  chat.api_key  = {display}  (as {KEY_NAME} in the private runtime env)")
+PY
+    then
         echo "  [OK] Updated: ${config_path}"
         return 0
     else
@@ -374,7 +545,9 @@ print(f'  chat.api_key  = {display}')
 
 # =============================================================================
 # Step 1: Resolve Python command
-# Uses Glob patterns to find venv Python in versioned project directories.
+# Try venv python first, fall back to system python3.
+# Editing models.yaml needs PyYAML, which the service requirements install into
+# each venv; a system python3 without it is rejected below before any prompt.
 # =============================================================================
 PYTHON_CMD=""
 
@@ -408,6 +581,12 @@ if [ -z "$PYTHON_CMD" ]; then
     exit 1
 fi
 
+
+if ! "${PYTHON_CMD}" -c "import yaml" >/dev/null 2>&1; then
+    echo "[ERROR] ${PYTHON_CMD} cannot import PyYAML, which is required to edit models.yaml."
+    echo "        Use a registry-center or orchestration-center venv python."
+    exit 1
+fi
 echo "[PYTHON] Using: ${PYTHON_CMD}"
 echo ""
 
@@ -615,7 +794,7 @@ if [ "${INTERACTIVE}" = "true" ]; then
             FAIL_COUNT=$((FAIL_COUNT + 1))
         fi
     elif [ "${DO_REGISTRY}" = "true" ]; then
-        echo "[WARN] No API key for registry-center. Skipping llm_config.json update."
+        echo "[WARN] No API key for registry-center. Skipping the models.yaml and runtime env update."
         echo "       Run configure_llm.sh --reg later after obtaining an API key."
     fi
 
@@ -627,7 +806,7 @@ if [ "${INTERACTIVE}" = "true" ]; then
             FAIL_COUNT=$((FAIL_COUNT + 1))
         fi
     elif [ "${DO_ORCHESTRATION}" = "true" ]; then
-        echo "[WARN] No API key for orchestration-center. Skipping llm_config.json update."
+        echo "[WARN] No API key for orchestration-center. Skipping the models.yaml and runtime env update."
         echo "       Run configure_llm.sh --orc later after obtaining an API key."
     fi
 
@@ -726,6 +905,22 @@ else
     echo "  API Key: ${KEY_MASK}"
 fi
 echo "=========================================="
+if [ "${SUCCESS_COUNT}" -gt 0 ]; then
+    # models.yaml and the private runtime env are not hot-reloaded.
+    echo ""
+    echo "[RESTART] The services read models.yaml and openan-runtime.env only at process start."
+    if [ -f /etc/systemd/system/openan-registry-center.service ] || [ -f /etc/systemd/system/openan-orchestration-center.service ]; then
+        echo "          Restart the configured services to load the change:"
+        if [ "${DO_REGISTRY}" = "true" ] && [ -f /etc/systemd/system/openan-registry-center.service ]; then
+            echo "            sudo systemctl restart openan-registry-center"
+        fi
+        if [ "${DO_ORCHESTRATION}" = "true" ] && [ -f /etc/systemd/system/openan-orchestration-center.service ]; then
+            echo "            sudo systemctl restart openan-orchestration-center"
+        fi
+    else
+        echo "          Stop the running services and re-run ./install.sh; it keeps this configuration."
+    fi
+fi
 
 if [ "${SUCCESS_COUNT}" -eq 0 ]; then
     echo ""

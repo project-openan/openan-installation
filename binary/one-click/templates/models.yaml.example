@@ -1,0 +1,26 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+# Copy separately for each service; all SDK-supported capabilities/providers
+# belong here. Secrets live in that service's private runtime env file.
+# Binary installer: installed as <svc>/etc/config/models.yaml, the managed LLM_CONFIG_FILE.
+# The chat values below are placeholders; ./configure_llm.sh writes chat.model/url here
+# and the key as LLM_CHAT_API_KEY into the private runtime env. Not hot-reloaded:
+# restart the service after any change.
+models:
+  chat:
+    provider: openai_compatible
+    model: replace-with-model-id
+    url: https://model.example.invalid/v1/chat/completions
+    api_key_env: LLM_CHAT_API_KEY
+# Add these to the OC file before enabling vector recall/rerank. They are optional
+# for the default catalog-only mode. For keyless endpoints omit api_key_env.
+#  embed:
+#    provider: openai_compatible
+#    model: your-embedding-model
+#    url: https://model.example.invalid/v1/embeddings
+#    api_key_env: LLM_EMBED_API_KEY
+#  rerank:
+#    provider: openai_compatible
+#    model: your-rerank-model
+#    url: https://model.example.invalid/v1/rerank
+#    api_key_env: LLM_RERANK_API_KEY
