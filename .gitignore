@@ -1,5 +1,9 @@
 # Local review/design notes and deployment secrets are not release inputs.
 reviews/
+# Binary migration working notes: prompts, recon and design drafts stay local.
+prompts/
+docs/binary-contract-recon.md
+docs/binary-contract-migration-design.md
 .env
 .env.*
 *.env
