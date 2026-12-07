@@ -1,10 +1,10 @@
 # HTTP/HTTPS与数据库部署契约
 
-English: [Deployment contract](TRANSPORT_DEPLOYMENT.md).
+English: [Deployment contract](../en/TRANSPORT_DEPLOYMENT.md).
 
-离线Kubernetes Chart与安装器在 `offline-install` 线上持续维护：它们使用独立模板，现已为离线部署实现账号（OC管理员初始化）、模型（完整models.yaml挂载）与前端（openan-portal）契约。参见 [offline-install/QUICKSTART.md](offline-install/QUICKSTART.md)。
+离线Kubernetes Chart与安装器在 `offline-install` 线上持续维护：它们使用独立模板，现已为离线部署实现账号（OC管理员初始化）、模型（完整models.yaml挂载）与前端（openan-portal）契约。参见 [offline-install/QUICKSTART.md](../../containerized/offline-install/QUICKSTART.md)。
 
-本次范围为 `online-install` 在线Chart、共享镜像构建脚本，以及新增整改的单机 `offline-install-compose`；`offline-install` 离线Kubernetes线按上段所述另行维护。下文Helm字段针对在线Chart；Compose使用独立的 [部署指南](offline-install-compose/README.md) 和配置模板。
+本次范围为 `online-install` 在线Chart、共享镜像构建脚本，以及新增整改的单机 `offline-install-compose`；`offline-install` 离线Kubernetes线按上段所述另行维护。下文Helm字段针对在线Chart；Compose使用独立的 [部署指南](../../containerized/offline-install-compose/README.md) 和配置模板。
 
 本版本Chart必须配合包含本次部署整改的RC/OC镜像。不能将旧v1.0.0镜像视作已包含新功能。先构建并明确指定镜像tag，再部署；源码Git ref与镜像tag分开。
 
@@ -196,7 +196,7 @@ CI分别验证Helm矩阵、错误配置和构建失败退出；RC已有Linux容�
 
 使用 `offline-install-compose/build/build-offline.sh` 将匹配服务源码构建的镜像、前端静态文件与公共模板打成白名单发布包；不会复制本地config.env、runtime、PKI或业务数据。离线端不拉镜像，校验失败阻止安装，配置按字面解析而不执行shell。
 
-前端由 `FRONTEND_TYPE` 选择（portal默认）；portal镜像待openan-portal#11发布，未包含该镜像的发布包仅携带workflow-designer前端。
+前端由 `FRONTEND_TYPE` 选择（portal默认）。portal `v1.0.0` 静态 dist 已发布，SHA256 为 `b43d943f45328ba8008dcb4d60d105e9e934e5737d040a6d8634986c0e04f9f5`；该发布事实不等于 portal 容器镜像已发布或已进入离线包。未包含 portal 镜像的发布包仍仅支持 workflow-designer 前端。
 
 数据库可选外部/内置MySQL或PostgreSQL，两个服务使用独立业务库和凭据。应用各单实例，Nginx是唯一公开入口，公共协议、两个后端协议与客户端证书校验分别配置。TLS、签名和Token身份保持独立。全量models.yaml只读挂载，密钥由私有runtime env注入。生成的runtime/compose.json含敏感值，不应提交或上传。
 

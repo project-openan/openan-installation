@@ -1,15 +1,15 @@
 # HTTP/HTTPS, Authentication and Database Deployment Contract
 
-[中文](TRANSPORT_DEPLOYMENT.zh.md) · [Quickstart](online-install/QUICKSTART.md) · [Offline Compose](offline-install-compose/README.md)
+[中文](../zh/TRANSPORT_DEPLOYMENT.zh.md) · [Quickstart](../../containerized/online-install/QUICKSTART.md) · [Offline Compose](../../containerized/offline-install-compose/README.md)
 
 ## Supported scope and source baseline
 
 This contract covers the maintained online Helm chart, shared image builder and single-host offline Compose.
-The offline Compose line selects its frontend with `FRONTEND_TYPE` (portal default); the portal image is
-pending publication (openan-portal#11), and bundles built without it carry only the workflow-designer frontend.
+The offline Compose line selects its frontend with `FRONTEND_TYPE` (portal default). The portal `v1.0.0` static dist is published with SHA256 `b43d943f45328ba8008dcb4d60d105e9e934e5737d040a6d8634986c0e04f9f5`;
+that release does not itself publish or add a portal container image to a bundle. Bundles built without a portal image support only the workflow-designer frontend.
 The offline Kubernetes chart and installer are maintained on the offline-install line: they carry their own
 templates and now implement the account (OC admin seeding), model (full models.yaml mount) and frontend
-(openan-portal) contracts for offline deployments. See offline-install/QUICKSTART.md.
+(openan-portal) contracts for offline deployments. See [offline-install/QUICKSTART.md](../../containerized/offline-install/QUICKSTART.md).
 
 CI builds accepted organization revisions, not personal forks:
 
@@ -100,7 +100,7 @@ use owner 10001 with directory 0700/file 0600 or read-only service-group access.
 
 ## HTTP/HTTPS and probes
 
-Start with [deployment.yaml.example](online-install/deployment.yaml.example) for external MySQL + HTTPS-no-mTLS.
+Start with [deployment.yaml.example](../../containerized/online-install/deployment.yaml.example) for external MySQL + HTTPS-no-mTLS.
 Specify complete models, compatible tags and all prepared Secrets. HTTP disables backend TLS, not authentication/signing.
 HTTPS probes validate the server CA; mTLS probes also present client identity. SANs must match actual proxy/probe names:
 
