@@ -850,3 +850,87 @@ The Python SDK source is in the `a2a-t-sdk-python` repository; end-to-end demos 
 [Installation and configuration: see the Java SDK user guide](https://github.com/project-openan/a2a-t-sdk-java/blob/main/docs/zh/%E7%94%A8%E6%88%B7%E6%8C%87%E5%8D%97.md)
 
 The Java SDK source and samples are in the `a2a-t-sdk-java` repository. Prepare JDK 17+, Maven, and a working LLM endpoint and API key before running.
+
+---
+
+## 7. Knowledge Service Installation
+
+Knowledge Service (knowledge-service) is deployed independently of the Registry Center and Orchestration Center. It uses Docker Compose to start four services: `postgresql` with pgvector, `opensearch`, `backend`, and `web`. Run the commands below from the repository root on the deployment host.
+
+### 7.1 Requirements
+
+- A single Linux host with Docker Engine and Docker Compose v2 supporting `up --wait`, plus `git`, `curl`, and `openssl`.
+- Host ports `8080` (web) and `8091` (backend) available; if occupied, change `WEB_PORT` or `KNOWLEDGE_BASE_PORT` in `deploy/.env` and update the check commands accordingly.
+- Set `vm.max_map_count` to at least `262144` on Linux (required by OpenSearch).
+- The first build requires access to container image registries, PyPI, and npm; PyPI and npm mirrors can be configured in `deploy/.env` via `PIP_INDEX_URL`, `PIP_TRUSTED_HOST`, and `NPM_REGISTRY`, while Docker registry mirrors must be configured on the Docker daemon side.
+
+### 7.2 Get the Code
+
+```bash
+git clone https://github.com/project-openan/knowledge-service.git
+cd knowledge-service
+```
+
+### 7.3 Configure the Environment File
+
+Copy `deploy/.env.example` to `deploy/.env` and fill in `POSTGRES_PASSWORD`, `RKB_DB_PASSWORD`, and `RKB_SECRET_KEY`:
+
+```bash
+(
+  umask 077
+  cp -n deploy/.env.example deploy/.env
+)
+```
+
+Alternatively, use the command below to generate the three required values when the file does not exist:
+
+```bash
+if [ ! -e deploy/.env ]; then
+  (
+    set -euC
+    umask 077
+    studio_pg_password="$(openssl rand -hex 24)"
+    studio_app_password="$(openssl rand -hex 24)"
+    studio_secret_key="$(openssl rand -hex 32)"
+    printf 'POSTGRES_PASSWORD=%s\nRKB_DB_PASSWORD=%s\nRKB_SECRET_KEY=%s\n' \
+      "$studio_pg_password" "$studio_app_password" "$studio_secret_key" > deploy/.env
+  )
+fi
+```
+
+### 7.4 Start and Check Services
+
+```bash
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build --wait
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml ps
+
+curl -fsSL --retry 5 --retry-connrefused -o /dev/null http://localhost:8080/
+curl -fsS --retry 5 --retry-connrefused http://localhost:8091/api/knowledge-service/v1/health
+curl -fsS --retry 5 --retry-connrefused http://localhost:8080/api/knowledge-service/v1/health
+```
+
+### 7.5 Verify and Sign In
+
+Expected: `config --quiet` prints nothing, `ps` shows all four services (`postgresql`, `opensearch`, `backend`, `web`) running, the web home page is reachable, and both health checks return `ok`. If OpenSearch fails to start, check that `vm.max_map_count` on the host is at least `262144`; for other issues, run `docker compose --env-file deploy/.env -f deploy/docker-compose.yml logs -f backend` to view backend logs.
+
+Open `http://localhost:8080/#/knowledge` (or the target server's web address for remote deployments); the default administrator username is `admin`. If `RKB_ADMIN_PASSWORD` is empty, a random initial password is generated when the new database is initialized; read it with:
+
+```bash
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml \
+  exec backend cat /data/rkb/initial-admin-password
+```
+
+Follow the on-screen prompt to change the password after the first sign-in; the password file is deleted after a successful change. If `RKB_ADMIN_PASSWORD` is set, use that value for the first sign-in.
+
+### 7.6 Uninstall
+
+```bash
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml down
+```
+
+This stops and removes the containers while keeping data volumes by default.
+
+Full details: [Knowledge Service README](https://github.com/project-openan/knowledge-service/blob/main/README.md) and [Knowledge Service User Guide](https://github.com/project-openan/knowledge-service/blob/main/docs/en/User_Guide.md).
+
+---

@@ -966,3 +966,84 @@ Java SDK源码和示例均位于 `a2a-t-sdk-java` 仓库。运行前需准备JDK
 
 ---
 
+## 七、知识服务安装步骤
+
+知识服务（knowledge-service）独立部署，不依赖注册中心和编排中心，使用 Docker Compose 启动带 pgvector 的 `postgresql`、`opensearch`、`backend` 和 `web` 四个服务。以下命令在部署主机的仓库根目录执行。
+
+### 7.1 环境要求
+
+- 单台 Linux 主机，安装 Docker Engine 和支持 `up --wait` 的 Docker Compose v2，并具备 `git`、`curl`、`openssl`。
+- 宿主机端口 `8080`（Web）和 `8091`（后端）未占用；端口已占用时可在 `deploy/.env` 中修改 `WEB_PORT` 或 `KNOWLEDGE_BASE_PORT`，并同步修改后续检查命令。
+- Linux 上将 `vm.max_map_count` 设置为至少 `262144`（OpenSearch 要求）。
+- 首次构建需要访问镜像仓库、PyPI 和 npm；PyPI 和 npm 镜像源可通过 `deploy/.env` 中的 `PIP_INDEX_URL`、`PIP_TRUSTED_HOST`、`NPM_REGISTRY` 配置，Docker 镜像仓库需在 Docker daemon 侧配置。
+
+### 7.2 获取代码
+
+```bash
+git clone https://github.com/project-openan/knowledge-service.git
+cd knowledge-service
+```
+
+### 7.3 配置环境文件
+
+复制 `deploy/.env.example` 为 `deploy/.env`，填入 `POSTGRES_PASSWORD`、`RKB_DB_PASSWORD` 和 `RKB_SECRET_KEY`：
+
+```bash
+(
+  umask 077
+  cp -n deploy/.env.example deploy/.env
+)
+```
+
+也可使用以下命令，在文件不存在时自动生成三个必填值：
+
+```bash
+if [ ! -e deploy/.env ]; then
+  (
+    set -euC
+    umask 077
+    studio_pg_password="$(openssl rand -hex 24)"
+    studio_app_password="$(openssl rand -hex 24)"
+    studio_secret_key="$(openssl rand -hex 32)"
+    printf 'POSTGRES_PASSWORD=%s\nRKB_DB_PASSWORD=%s\nRKB_SECRET_KEY=%s\n' \
+      "$studio_pg_password" "$studio_app_password" "$studio_secret_key" > deploy/.env
+  )
+fi
+```
+
+### 7.4 启动并检查服务
+
+```bash
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build --wait
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml ps
+
+curl -fsSL --retry 5 --retry-connrefused -o /dev/null http://localhost:8080/
+curl -fsS --retry 5 --retry-connrefused http://localhost:8091/api/knowledge-service/v1/health
+curl -fsS --retry 5 --retry-connrefused http://localhost:8080/api/knowledge-service/v1/health
+```
+
+### 7.5 校验与登录
+
+预期 `config --quiet` 无输出，`ps` 显示 `postgresql`、`opensearch`、`backend`、`web` 四个服务均为运行状态，Web 首页可访问，两条健康检查均返回 `ok`。若 OpenSearch 启动失败，请检查宿主机 `vm.max_map_count` 是否不小于 `262144`；其他异常可执行 `docker compose --env-file deploy/.env -f deploy/docker-compose.yml logs -f backend` 查看日志。
+
+打开 `http://localhost:8080/#/knowledge`（远程部署使用目标服务器的 Web 地址），默认管理员用户名为 `admin`。若 `RKB_ADMIN_PASSWORD` 留空，新数据库初始化时会生成随机初始密码，可执行以下命令读取：
+
+```bash
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml \
+  exec backend cat /data/rkb/initial-admin-password
+```
+
+首次登录后按界面提示改密，改密成功后密码文件自动删除；若设置了 `RKB_ADMIN_PASSWORD`，首次登录使用该配置值。
+
+### 7.6 卸载
+
+```bash
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml down
+```
+
+该命令停止并移除容器，默认保留数据卷。
+
+完整说明见[知识服务 README](https://github.com/project-openan/knowledge-service/blob/main/README.md) 与[知识服务用户指南](https://github.com/project-openan/knowledge-service/blob/main/docs/zh/%E7%94%A8%E6%88%B7%E6%8C%87%E5%8D%97.md)。
+
+---
