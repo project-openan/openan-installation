@@ -1082,3 +1082,247 @@ def test_issue40_offline_cert_ca_has_key_usage(tmp_path):
     assert "X509v3 Key Usage: critical" in text
     assert "Certificate Sign" in text
     assert "CA:TRUE" in text
+
+
+# --- Issue #75: a re-run that configures the LLM applies the new settings ---
+
+LLM_ANNOTATION = "openan-online-installer/llm-settings-updated"
+
+
+class _FakeCluster:
+    """kubectl stand-in holding objects by (kind, name): answers the exists /
+    label / -o json reads and the create/replace writes the wizard submits
+    (stdin only), with resourceVersion checks like the API server."""
+
+    def __init__(self):
+        self.objects = {}
+        self.calls = []
+
+    def add(self, kind, name, data, labelled=True, secret=False):
+        encoded = {key: base64.b64encode(value.encode()).decode() for key, value in data.items()} \
+            if secret else dict(data)
+        self.objects[(kind, name)] = {
+            "apiVersion": "v1", "kind": "Secret" if secret else "ConfigMap",
+            "metadata": {"namespace": "openan", "name": name, "resourceVersion": "1", "uid": "u-" + name,
+                         "managedFields": [{"manager": "kubectl-create"}],
+                         "labels": {"openan-online-installer": "true"} if labelled else {}},
+            **({"type": "Opaque"} if secret else {}), "data": encoded}
+
+    def decoded(self, name):
+        return {key: base64.b64decode(value).decode()
+                for key, value in self.objects[("secret", name)]["data"].items()}
+
+    def run(self, command, **kwargs):
+        argv = [str(part) for part in command]
+        self.calls.append((argv, kwargs.get("input")))
+        done = lambda code=0, out="", err="": subprocess.CompletedProcess(command, code, out, err)
+        if argv[1:2] == ["get"] and len(argv) > 3 and argv[2] in ("secret", "configmap"):
+            obj = self.objects.get((argv[2], argv[3]))
+            if "--ignore-not-found" in argv:
+                return done(out=f"{argv[2]}/{argv[3]}\n" if obj else "")
+            if obj is None:
+                return done(1, err="NotFound")
+            output = argv[argv.index("-o") + 1]
+            if output.startswith("jsonpath="):
+                return done(out=obj["metadata"]["labels"].get("openan-online-installer", ""))
+            return done(out=json.dumps(obj))
+        if argv[1:] in (["create", "-f", "-"], ["replace", "-f", "-"]):
+            document = json.loads(kwargs["input"])
+            kind = document["kind"].lower()
+            key = (kind, document["metadata"]["name"])
+            if argv[1] == "replace":
+                current = self.objects.get(key)
+                if current is None or document["metadata"].get("resourceVersion") != current["metadata"]["resourceVersion"]:
+                    return done(1, err="Conflict: " + kwargs["input"])
+                document["metadata"]["resourceVersion"] = str(int(current["metadata"]["resourceVersion"]) + 1)
+            elif key in self.objects:
+                return done(1, err="AlreadyExists")
+            self.objects[key] = document
+            return done()
+        if argv[1:3] == ["create", "namespace"]:
+            return done(out="{}")
+        return done()
+
+    def writes(self, verb):
+        return [json.loads(stdin)["metadata"]["name"] for argv, stdin in self.calls if argv[1:] == [verb, "-f", "-"]]
+
+
+def _previous_install(cluster):
+    """Objects of a first wizard run: model A / key K1 everywhere."""
+    cluster.add("secret", "openan-pg", {"postgres-password": "OldPgPass9!"}, secret=True)
+    for name in ("openan-rc-models", "openan-oc-models"):
+        cluster.add("configmap", name, {"models.yaml": 'models:\n  chat:\n    model: "model-A"\n'})
+    cluster.add("secret", "openan-rc-runtime", {
+        "INTEGRATION_TOKEN_HMAC_KEY": "old-hmac", "INTEGRATION_FINGERPRINT_KEY": "old-fingerprint",
+        "LLM_CHAT_API_KEY": "key-K1", "LLM_EMBED_API_KEY": "old-embed-key"}, secret=True)
+    cluster.add("secret", "openan-rc-credentials", {"integration_credentials.conf": "token_hash=old"}, secret=True)
+    cluster.add("secret", "openan-oc-runtime", {
+        "OC_ADMIN_INITIAL_PASSWORD": "OldAdmin9!xy", "REGISTRY_ACCESS_TOKEN": "old-token",
+        "LLM_CHAT_API_KEY": "key-K1", "A2AT_LLM_API_KEY": "old-a2at-key"}, secret=True)
+
+
+def test_issue75_rerun_merges_only_llm_keys_into_the_runtime_secret(monkeypatch, capsys):
+    module = wizard()
+    cluster = _FakeCluster()
+    _previous_install(cluster)
+    monkeypatch.setattr(module.subprocess, "run", cluster.run)
+    updated = module.apply_llm_keys("openan", "openan-oc-runtime",
+                                    {"OC_ADMIN_INITIAL_PASSWORD": "NewAdmin9!xy", "LLM_CHAT_API_KEY": "key-K2"},
+                                    {"LLM_CHAT_API_KEY": "key-K2", "LLM_EMBED_API_KEY": "embed-K2"})
+    assert updated is True
+    assert cluster.decoded("openan-oc-runtime") == {
+        # every other credential is kept exactly as the first run created it
+        "OC_ADMIN_INITIAL_PASSWORD": "OldAdmin9!xy", "REGISTRY_ACCESS_TOKEN": "old-token",
+        # LLM keys follow this run: set, added, and the unconfigured one removed
+        "LLM_CHAT_API_KEY": "key-K2", "LLM_EMBED_API_KEY": "embed-K2"}
+    stored = cluster.objects[("secret", "openan-oc-runtime")]
+    assert stored["metadata"]["labels"] == {"openan-online-installer": "true"}
+    assert stored["type"] == "Opaque" and "managedFields" not in stored["metadata"]
+    assert cluster.writes("replace") == ["openan-oc-runtime"] and not cluster.writes("create")
+    out = capsys.readouterr().out
+    assert "LLM_CHAT_API_KEY, LLM_EMBED_API_KEY" in out and "removed A2AT_LLM_API_KEY" in out
+    assert "all other keys kept unchanged" in out
+    for value in ("key-K2", "embed-K2", "NewAdmin9!xy", "OldAdmin9!xy"):
+        assert value not in out
+    # secrets travel only on stdin, never in kubectl arguments
+    assert all("key-K2" not in " ".join(argv) for argv, _ in cluster.calls)
+
+
+def test_issue75_rerun_writes_new_settings_into_the_models_configmap(monkeypatch, capsys):
+    module = wizard()
+    cluster = _FakeCluster()
+    _previous_install(cluster)
+    monkeypatch.setattr(module.subprocess, "run", cluster.run)
+    assert module.apply_models_configmap("openan", "openan-rc-models", {"models.yaml": "models: B\n"}) is True
+    assert cluster.objects[("configmap", "openan-rc-models")]["data"] == {"models.yaml": "models: B\n"}
+    out = capsys.readouterr().out
+    assert "'openan-rc-models'" in out and "updated with the LLM settings entered in this run" in out
+    assert "NOT applied" not in out
+
+
+def test_issue75_first_run_still_creates_and_foreign_objects_are_refused(monkeypatch):
+    module = wizard()
+    cluster = _FakeCluster()
+    monkeypatch.setattr(module.subprocess, "run", cluster.run)
+    assert module.apply_models_configmap("openan", "openan-rc-models", {"models.yaml": "m"}) is False
+    assert module.apply_llm_keys("openan", "openan-rc-runtime", {"LLM_CHAT_API_KEY": "k", "OTHER": "o"},
+                                 {"LLM_CHAT_API_KEY": "k"}) is False
+    assert cluster.decoded("openan-rc-runtime") == {"LLM_CHAT_API_KEY": "k", "OTHER": "o"}
+    # nothing to create (admin skipped, no LLM key outside the merge path)
+    assert module.apply_llm_keys("openan", "openan-oc-runtime", {}, {"LLM_CHAT_API_KEY": "k"}) is False
+    assert ("secret", "openan-oc-runtime") not in cluster.objects
+    assert not cluster.writes("replace")
+    # objects created outside the wizard are never adopted or changed
+    cluster.add("secret", "operator-runtime", {"LLM_CHAT_API_KEY": "operator-key"}, labelled=False, secret=True)
+    cluster.add("configmap", "operator-models", {"models.yaml": "operator"}, labelled=False)
+    with pytest.raises(RuntimeError, match="already exists"):
+        module.apply_llm_keys("openan", "operator-runtime", {}, {"LLM_CHAT_API_KEY": "k"})
+    with pytest.raises(RuntimeError, match="already exists"):
+        module.apply_models_configmap("openan", "operator-models", {"models.yaml": "m"})
+    assert cluster.decoded("operator-runtime") == {"LLM_CHAT_API_KEY": "operator-key"}
+    assert not cluster.writes("replace")
+
+
+def test_issue75_failed_update_never_echoes_kubectl_output(monkeypatch):
+    module = wizard()
+    cluster = _FakeCluster()
+    _previous_install(cluster)
+    real_run = cluster.run
+
+    def conflicting(command, **kwargs):
+        if list(command[1:2]) == ["replace"]:
+            return subprocess.CompletedProcess(command, 1, "", "Conflict " + kwargs["input"])
+        return real_run(command, **kwargs)
+    monkeypatch.setattr(module.subprocess, "run", conflicting)
+    with pytest.raises(RuntimeError) as error:
+        module.apply_llm_keys("openan", "openan-rc-runtime", {}, {"LLM_CHAT_API_KEY": "key-K2"})
+    assert "Updating Secret 'openan-rc-runtime' failed" in str(error.value)
+    assert "key-K2" not in str(error.value) and "a2V5LUsy" not in str(error.value)
+    assert cluster.decoded("openan-rc-runtime")["LLM_CHAT_API_KEY"] == "key-K1"
+
+
+def test_issue75_wizard_rerun_with_llm_now_applies_model_url_and_key(tmp_path, monkeypatch, capsys):
+    # Reproduction of #75: install with model A / key K1, re-run, answer "now"
+    # in step 4 with model B / key K2. The models ConfigMaps and the LLM keys
+    # of both runtime Secrets follow this run; every other credential is kept;
+    # the values make helm upgrade restart both services.
+    module = wizard()
+    cluster = _FakeCluster()
+    _previous_install(cluster)
+    _mock_wizard(
+        monkeypatch, module,
+        asks=["v1.0.0", "v1.0.0", "model-B", "https://llm-b.example/v1/chat/completions"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "now", "yes", "auto", "no"],
+        secrets=["key-K2", "PgSecret9!", "AdminPassw0rd!xy"],
+        optional=iter(["", "", ""]),  # no embed/rerank, no A2A-T model
+    )
+    monkeypatch.setattr(module.subprocess, "run", cluster.run)
+    output = tmp_path / "values.json"
+    module.configure("openan", "openan", output, tag="tested")
+
+    for name in ("openan-rc-models", "openan-oc-models"):
+        models = cluster.objects[("configmap", name)]["data"]["models.yaml"]
+        assert '"model-B"' in models and '"https://llm-b.example/v1/chat/completions"' in models
+        assert "model-A" not in models and "key-K2" not in models
+    assert cluster.decoded("openan-rc-runtime") == {
+        "INTEGRATION_TOKEN_HMAC_KEY": "old-hmac", "INTEGRATION_FINGERPRINT_KEY": "old-fingerprint",
+        "LLM_CHAT_API_KEY": "key-K2"}
+    assert cluster.decoded("openan-oc-runtime") == {
+        "OC_ADMIN_INITIAL_PASSWORD": "OldAdmin9!xy", "REGISTRY_ACCESS_TOKEN": "old-token",
+        "LLM_CHAT_API_KEY": "key-K2"}
+    # the other wizard objects are reused untouched, as before
+    assert cluster.decoded("openan-pg") == {"postgres-password": "OldPgPass9!"}
+    assert cluster.decoded("openan-rc-credentials") == {"integration_credentials.conf": "token_hash=old"}
+    assert sorted(cluster.writes("replace")) == ["openan-oc-models", "openan-oc-runtime",
+                                                 "openan-rc-models", "openan-rc-runtime"]
+    assert not cluster.writes("create")
+
+    text = output.read_text(encoding="utf-8")
+    values = json.loads(text)
+    assert values["registry"]["modelsConfigMap"] == "openan-rc-models"
+    assert values["orchestration"]["modelsConfigMap"] == "openan-oc-models"
+    for component in ("registry", "orchestration"):
+        assert set(values[component]["podAnnotations"]) == {LLM_ANNOTATION}
+    out = capsys.readouterr().out
+    assert "LLM settings updated for registry, orchestration" in out
+    for secret in ("key-K2", "key-K1", "AdminPassw0rd!xy", "PgSecret9!"):
+        assert secret not in text and secret not in out
+        assert all(secret not in " ".join(argv) for argv, _ in cluster.calls)
+
+
+def test_issue75_wizard_rerun_with_llm_skip_keeps_previous_objects(tmp_path, monkeypatch, capsys):
+    module = wizard()
+    cluster = _FakeCluster()
+    _previous_install(cluster)
+    snapshot = lambda: {key: json.dumps(obj, sort_keys=True) for key, obj in cluster.objects.items()}
+    before = snapshot()
+    _mock_wizard(
+        monkeypatch, module,
+        asks=["v1.0.0", "v1.0.0"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "auto", "no"],
+        secrets=["PgSecret9!", "AdminPassw0rd!xy"],
+    )
+    monkeypatch.setattr(module.subprocess, "run", cluster.run)
+    output = tmp_path / "values.json"
+    module.configure("openan", "openan", output, tag="tested")
+    assert snapshot() == before
+    assert not cluster.writes("replace") and not cluster.writes("create")
+    values = json.loads(output.read_text(encoding="utf-8"))
+    assert "podAnnotations" not in values["registry"] and "podAnnotations" not in values["orchestration"]
+    assert "reusing the previous values" in capsys.readouterr().out
+
+
+def test_issue75_pod_annotations_restart_the_services_on_upgrade():
+    # The wizard's ConfigMap/Secret are outside the chart's checksums; a
+    # podAnnotations value lands in the pod template so helm upgrade rolls.
+    default = render()
+    for deployment in ("registry-center", "orchestration-center"):
+        annotations = default[f"Deployment/{deployment}"]["spec"]["template"]["metadata"]["annotations"]
+        assert set(annotations) == {"checksum/config", "checksum/models"}
+    stamp = "2026-12-24T10:00:00Z"
+    docs = render({f"registry.podAnnotations.{LLM_ANNOTATION}": stamp,
+                   f"orchestration.podAnnotations.{LLM_ANNOTATION}": stamp})
+    for deployment in ("registry-center", "orchestration-center"):
+        annotations = docs[f"Deployment/{deployment}"]["spec"]["template"]["metadata"]["annotations"]
+        assert annotations[LLM_ANNOTATION] == stamp
+        assert {"checksum/config", "checksum/models"} <= set(annotations)

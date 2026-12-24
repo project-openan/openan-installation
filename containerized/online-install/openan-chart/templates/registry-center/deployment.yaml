@@ -24,6 +24,9 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/registry-center/configmap.yaml") . | sha256sum }}
         checksum/models: {{ include (print $.Template.BasePath "/registry-center/models.yaml") . | sha256sum }}
+        {{- with $c.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
       {{- include "openan.probeHostAliases" (dict "component" "registry" "config" $c) | nindent 6 }}
       terminationGracePeriodSeconds: 60

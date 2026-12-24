@@ -19,4 +19,4 @@ helm template openan . --namespace openan -f deployment.yaml
 helm upgrade --install openan . -n openan --create-namespace -f deployment.yaml
 ```
 
-Rebuild the matching service images before using this chart. Offline render/lint validates templates, not Secret contents or runtime/cluster behavior. Certificate Secret changes require a Pod rollout because file mounts use subPath.
+Rebuild the matching service images before using this chart. Offline render/lint validates templates, not Secret contents or runtime/cluster behavior. Certificate Secret changes require a Pod rollout because file mounts use subPath. `registry.podAnnotations` / `orchestration.podAnnotations` add pod annotations; changing a value restarts that service on `helm upgrade` (the online wizard sets `openan-online-installer/llm-settings-updated` after a re-run changed the LLM settings in its own ConfigMaps/Secrets, which the chart's checksums do not cover).
