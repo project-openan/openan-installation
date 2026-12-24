@@ -161,6 +161,9 @@ registry:
   publicBaseUrl: ""
   extraEnv: {}  # Non-secret REGISTRY_* provider policies; secrets belong in runtimeSecret
   modelsConfigMap: ""  # Existing ConfigMap with models.yaml; otherwise llm entries below
+  # Extra pod annotations; a changed value restarts the pods on helm upgrade
+  # (the online wizard sets one when a re-run changes the LLM settings).
+  podAnnotations: {}
   enabled: true
   # Runtime event listeners/dispatchers are not coordinated across replicas.
   replicas: 1
@@ -279,6 +282,7 @@ orchestration:
   clientVerifyServer: true
   registryClientSecret: ""  # Optional trust.cer, client.cer, client_key.pem
   modelsConfigMap: ""
+  podAnnotations: {}  # As registry.podAnnotations
   tls:
     enabled: false
     verifyClient: false

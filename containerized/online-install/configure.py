@@ -14,10 +14,14 @@ empty catch-all Ingress host for direct LB-IP access.
 
 Production profiles (HTTPS, host-based routing) use reviewed values (see
 example.values.yaml) and existing Secrets instead. No defaults for
-passwords, no credential arguments, no Secret overwrite.
+passwords, no credential arguments, no Secret overwrite: a re-run reuses
+the objects of a previous run, except that answering "now" in step 4
+writes the new LLM settings into the models ConfigMaps and only the LLM
+keys of the runtime Secrets.
 """
 import argparse
 import base64
+from datetime import datetime, timezone
 import getpass
 import hashlib
 import hmac
@@ -101,20 +105,72 @@ def bundled_backends():
 # the same name still fail fast — the offline installer's Secret contract.
 WIZARD_LABEL = "openan-online-installer"
 
+# Runtime Secret keys that hold the step-4 (LLM) credentials. A re-run that
+# configures the LLM rewrites only these keys of an existing runtime Secret;
+# every other key (integration keys, registry access token, admin password)
+# is kept as it is.
+LLM_SECRET_KEYS = ("LLM_CHAT_API_KEY", "LLM_EMBED_API_KEY", "LLM_RERANK_API_KEY", "A2AT_LLM_API_KEY")
+
+# Pod annotation set when a re-run changed the LLM settings of an existing
+# installation: the chart cannot checksum the wizard's own ConfigMap/Secret,
+# so this value makes helm upgrade restart the pods that read them.
+LLM_UPDATED_ANNOTATION = "openan-online-installer/llm-settings-updated"
+
+_KIND_LABELS = {"secret": "Secret", "configmap": "ConfigMap"}
+_FOREIGN_HINTS = {"secret": "use reviewed values for upgrades instead of overwriting",
+                  "configmap": "use existing references for upgrades"}
+
+
+def _wizard_owned(kind, namespace, name):
+    """False when the object does not exist, True when a previous wizard run
+    created it; an object created outside the wizard is refused."""
+    label = _KIND_LABELS[kind]
+    result = _kubectl_json(["get", kind, name, "-n", namespace, "--ignore-not-found", "-o", "name"])
+    if result.returncode:
+        raise RuntimeError(f"Could not check {label} '{name}' in namespace '{namespace}'; verify kubeconfig and RBAC")
+    if not result.stdout.strip():
+        return False
+    owned = _kubectl_json(["get", kind, name, "-n", namespace,
+                           "-o", f"jsonpath={{.metadata.labels.{WIZARD_LABEL}}}"])
+    if owned.returncode == 0 and owned.stdout.strip() == "true":
+        return True
+    raise RuntimeError(f"{label} '{name}' already exists; {_FOREIGN_HINTS[kind]}")
+
+
+def _replace_data(kind, namespace, name, update):
+    """Read the object, let update(data) return its new data, and write it
+    back with kubectl replace via stdin. The resourceVersion guards against
+    concurrent changes; kubectl output is never echoed (it can hold data)."""
+    label = _KIND_LABELS[kind]
+    result = _kubectl_json(["get", kind, name, "-n", namespace, "-o", "json"])
+    try:
+        current = json.loads(result.stdout) if result.returncode == 0 else None
+    except ValueError:
+        current = None
+    if not isinstance(current, dict):
+        raise RuntimeError(f"Could not read {label} '{name}' in namespace '{namespace}'; verify kubeconfig and RBAC")
+    metadata = current.get("metadata") or {}
+    document = {"apiVersion": "v1", "kind": label,
+                "metadata": {key: metadata[key] for key in
+                             ("namespace", "name", "labels", "annotations", "resourceVersion")
+                             if key in metadata},
+                "data": update(dict(current.get("data") or {}))}
+    if kind == "secret":
+        document["type"] = current.get("type") or "Opaque"
+    elif current.get("binaryData"):
+        document["binaryData"] = current["binaryData"]
+    result = _kubectl_json(["replace", "-f", "-"], stdin=json.dumps(document))
+    if result.returncode:
+        raise RuntimeError(f"Updating {label} '{name}' failed (changed meanwhile or not permitted); "
+                           f"re-run the wizard or inspect Kubernetes status without exposing credentials")
+
 
 def create_secret(namespace, name, values):
-    result = _kubectl_json(["get", "secret", name, "-n", namespace, "--ignore-not-found", "-o", "name"])
-    if result.returncode:
-        raise RuntimeError(f"Could not check Secret '{name}' in namespace '{namespace}'; verify kubeconfig and RBAC")
-    if result.stdout.strip():
-        owned = _kubectl_json(["get", "secret", name, "-n", namespace,
-                               "-o", f"jsonpath={{.metadata.labels.{WIZARD_LABEL}}}"])
-        if owned.returncode == 0 and owned.stdout.strip() == "true":
-            print(f"  [INFO] Secret '{name}' from a previous wizard run found — reusing the "
-                  f"previous values; entries made this run are NOT applied "
-                  f"(delete the Secret first to set new credentials)")
-            return
-        raise RuntimeError(f"Secret '{name}' already exists; use reviewed values for upgrades instead of overwriting")
+    if _wizard_owned("secret", namespace, name):
+        print(f"  [INFO] Secret '{name}' from a previous wizard run found — reusing the "
+              f"previous values; entries made this run are NOT applied "
+              f"(delete the Secret first to set new credentials)")
+        return
     document = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
                 "metadata": {"namespace": namespace, "name": name,
                              "labels": {WIZARD_LABEL: "true"}},
@@ -126,18 +182,11 @@ def create_secret(namespace, name, values):
 
 
 def create_configmap(namespace, name, data):
-    result = _kubectl_json(["get", "configmap", name, "-n", namespace, "--ignore-not-found", "-o", "name"])
-    if result.returncode:
-        raise RuntimeError(f"Could not check ConfigMap '{name}' in namespace '{namespace}'; verify kubeconfig and RBAC")
-    if result.stdout.strip():
-        owned = _kubectl_json(["get", "configmap", name, "-n", namespace,
-                               "-o", f"jsonpath={{.metadata.labels.{WIZARD_LABEL}}}"])
-        if owned.returncode == 0 and owned.stdout.strip() == "true":
-            print(f"  [INFO] ConfigMap '{name}' from a previous wizard run found — reusing the "
-                  f"previous content; entries made this run are NOT applied "
-                  f"(delete the ConfigMap first to regenerate it)")
-            return
-        raise RuntimeError(f"ConfigMap '{name}' already exists; use existing references for upgrades")
+    if _wizard_owned("configmap", namespace, name):
+        print(f"  [INFO] ConfigMap '{name}' from a previous wizard run found — reusing the "
+              f"previous content; entries made this run are NOT applied "
+              f"(delete the ConfigMap first to regenerate it)")
+        return
     document = {"apiVersion": "v1", "kind": "ConfigMap",
                 "metadata": {"namespace": namespace, "name": name,
                              "labels": {WIZARD_LABEL: "true"}},
@@ -145,6 +194,59 @@ def create_configmap(namespace, name, data):
     result = _kubectl_json(["create", "-f", "-"], stdin=json.dumps(document))
     if result.returncode:
         raise RuntimeError(f"Creating ConfigMap '{name}' failed; inspect Kubernetes status without exposing credentials")
+
+
+def apply_models_configmap(namespace, name, data):
+    """Create the models ConfigMap, or write this run's LLM settings into the
+    one a previous wizard run created (issue #75). True when it was updated."""
+    if not _wizard_owned("configmap", namespace, name):
+        create_configmap(namespace, name, data)
+        return False
+
+    def update(current):
+        current.update(data)
+        return current
+    _replace_data("configmap", namespace, name, update)
+    print(f"  [OK] ConfigMap '{name}' from a previous wizard run updated with the "
+          f"LLM settings entered in this run")
+    return True
+
+
+def apply_llm_keys(namespace, name, values, llm_keys):
+    """Create the runtime Secret from values (when there are any), or merge
+    this run's LLM keys into the one a previous wizard run created (issue
+    #75): the LLM_SECRET_KEYS entries are set to llm_keys (those not
+    configured this run are removed, as models.yaml no longer names them);
+    every other key is kept. True when an existing Secret was updated.
+    Only key names are printed, never values."""
+    if not _wizard_owned("secret", namespace, name):
+        if values:
+            create_secret(namespace, name, values)
+        return False
+    removed = []
+
+    def update(current):
+        for key in LLM_SECRET_KEYS:
+            if key in current and key not in llm_keys:
+                removed.append(key)
+                del current[key]
+        current.update({key: base64.b64encode(value.encode()).decode() for key, value in llm_keys.items()})
+        return current
+    _replace_data("secret", namespace, name, update)
+    message = f"  [OK] Secret '{name}' from a previous wizard run: set {', '.join(sorted(llm_keys))}"
+    if removed:
+        message += f"; removed {', '.join(removed)} (not configured in this run)"
+    print(message + "; all other keys kept unchanged (values entered this run for them are NOT applied)")
+    return True
+
+
+def llm_secret_data(config):
+    """Runtime Secret entries for one component's collected LLM config."""
+    data = {"LLM_CHAT_API_KEY": config["chat"][2]}
+    for capability in ("embed", "rerank"):
+        if config[capability]:
+            data[f"LLM_{capability.upper()}_API_KEY"] = config[capability][2]
+    return data
 
 
 def step_banner(step, total, title):
@@ -575,39 +677,54 @@ def configure(namespace, release, output, tag=None):
         if components["orchestration"]:
             create_secret(namespace, prefix + "oc-db", {"db-password": db_password})
 
+    # Components whose LLM settings were changed on an existing installation
+    # (re-run with "Configure LLM now"); their pods restart on deploy.
+    llm_updated = []
     if configure_llm == "now":
         for component in enabled:
             name = prefix + ("rc-models" if component == "registry" else "oc-models")
-            create_configmap(namespace, name,
-                             {"models.yaml": models_yaml(llm[component]["chat"],
-                                                         llm[component]["embed"],
-                                                         llm[component]["rerank"])})
+            if apply_models_configmap(namespace, name,
+                                      {"models.yaml": models_yaml(llm[component]["chat"],
+                                                                  llm[component]["embed"],
+                                                                  llm[component]["rerank"])}):
+                llm_updated.append(component)
             models_ref[component] = name
 
     rc_runtime = {"INTEGRATION_TOKEN_HMAC_KEY": hmac_key, "INTEGRATION_FINGERPRINT_KEY": fingerprint} \
         if components["registry"] else None
     if rc_runtime is not None and configure_llm == "now" and components["registry"]:
-        rc_runtime["LLM_CHAT_API_KEY"] = llm["registry"]["chat"][2]
-        for capability in ("embed", "rerank"):
-            if llm["registry"][capability]:
-                rc_runtime[f"LLM_{capability.upper()}_API_KEY"] = llm["registry"][capability][2]
+        rc_runtime.update(llm_secret_data(llm["registry"]))
     oc_runtime = {}
     if admin is not None:
         oc_runtime["OC_ADMIN_INITIAL_PASSWORD"] = admin
         if components["registry"]:
             oc_runtime["REGISTRY_ACCESS_TOKEN"] = token
         if configure_llm == "now" and components["orchestration"]:
-            oc_runtime["LLM_CHAT_API_KEY"] = llm["orchestration"]["chat"][2]
-            for capability in ("embed", "rerank"):
-                if llm["orchestration"][capability]:
-                    oc_runtime[f"LLM_{capability.upper()}_API_KEY"] = llm["orchestration"][capability][2]
+            oc_runtime.update(llm_secret_data(llm["orchestration"]))
     if a2at:
         oc_runtime["A2AT_LLM_API_KEY"] = a2at["key"]
     if rc_runtime is not None:
-        create_secret(namespace, prefix + "rc-runtime", rc_runtime)
+        if configure_llm == "now":
+            if (apply_llm_keys(namespace, prefix + "rc-runtime", rc_runtime, llm_secret_data(llm["registry"]))
+                    and "registry" not in llm_updated):
+                llm_updated.append("registry")
+        else:
+            create_secret(namespace, prefix + "rc-runtime", rc_runtime)
         create_secret(namespace, prefix + "rc-credentials", {"integration_credentials.conf": credential})
-    if oc_runtime:
+    if configure_llm == "now" and components["orchestration"]:
+        oc_llm = llm_secret_data(llm["orchestration"])
+        if a2at:
+            oc_llm["A2AT_LLM_API_KEY"] = a2at["key"]
+        if (apply_llm_keys(namespace, prefix + "oc-runtime", oc_runtime, oc_llm)
+                and "orchestration" not in llm_updated):
+            llm_updated.append("orchestration")
+    elif oc_runtime:
         create_secret(namespace, prefix + "oc-runtime", oc_runtime)
+    llm_stamp = None
+    if llm_updated:
+        llm_stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        print(f"  -> LLM settings updated for {', '.join(c for c in COMPONENTS if c in llm_updated)};"
+              f" these pods restart on deploy to load them")
 
     # --- HTTPS (optional, self-signed) ---------------------------------------
     https_enabled = choose("Enable HTTPS with self-signed certificates", ["yes", "no"], "yes")
@@ -771,6 +888,12 @@ def configure(namespace, release, output, tag=None):
     values["ingress"] = {"host": ingress_host}
     if https_enabled == "yes" and ingress_host:
         values["ingress"]["tls"] = {"enabled": True, "secretName": prefix + "public-tls"}
+
+    # A changed LLM setting lives in the wizard's own ConfigMap/Secret, which
+    # the chart's checksum annotations do not cover: a pod annotation with the
+    # update time makes helm upgrade restart the affected pods (issue #75).
+    for component in llm_updated:
+        values[component]["podAnnotations"] = {LLM_UPDATED_ANNOTATION: llm_stamp}
 
     # Only non-secret JSON/YAML-compatible values. Exclusive creation preserves operator files.
     with output.open("x", encoding="utf-8") as stream:
