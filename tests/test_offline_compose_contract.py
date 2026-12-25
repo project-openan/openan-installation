@@ -423,6 +423,36 @@ def test_failed_checksum_is_a_blocker_not_a_warning(tmp_path):
     assert result.returncode != 0 and "checksum FAILED" in result.stderr
 
 
+@pytest.mark.parametrize("password", ["eval-Pass-123", None])
+def test_eval_mode_completes_its_branch(tmp_path, password):
+    """install.sh --eval used to stop at its first line (log_info undefined) and then at `local` outside a function."""
+    if not BASH:
+        pytest.skip("Bash unavailable")
+    bundle = tmp_path / "bundle"
+    (bundle / "scripts/lib").mkdir(parents=True)
+    (bundle / "tool").mkdir()
+    shutil.copy(OFFLINE / "scripts/install.sh", bundle / "scripts/install.sh")
+    shutil.copy(OFFLINE / "scripts/lib/common.sh", bundle / "scripts/lib/common.sh")
+    secrets = 'printf "OC_ADMIN_INITIAL_PASSWORD=%s\\n" "$EVAL_PASSWORD" > "$(dirname "$0")/../orchestration.env"\n'
+    (bundle / "scripts/gen-secrets.sh").write_text(secrets if password else "exit 0\n", newline="\n")
+    (bundle / "tool/gen-certs.sh").write_text("exit 1\n", newline="\n")
+    (bundle / "config.env").write_text("DATABASE_INTERNAL=false\nREGISTRY_SIGN_ENABLED=true\n", newline="\n")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "id").write_text("#!/bin/sh\necho 1000\n", newline="\n")
+    (fake_bin / "id").chmod(0o755)
+    result = subprocess.run([BASH, "-c", 'PATH="$1:$PATH" EVAL_PASSWORD="$2" exec bash "$3" --eval',
+                             "test", shell_path(fake_bin), password or "", shell_path(bundle / "scripts/install.sh")],
+                            encoding="utf-8", capture_output=True, timeout=30)
+    # The eval branch finishes; the run then stops at the root check that follows it.
+    assert "Evaluation configuration applied" in result.stdout, result.stderr
+    assert result.returncode == 1 and "Run as root" in result.stderr
+    assert "command not found" not in result.stderr and "can only be used in a function" not in result.stderr
+    config = (bundle / "config.env").read_text()
+    assert "DATABASE_INTERNAL=true" in config and "REGISTRY_SIGN_ENABLED=false" in config
+    assert ("Admin login password: " + password in result.stdout) if password else ("Admin login password" not in result.stdout)
+
+
 @pytest.mark.parametrize("args", [["--tag"], ["--tag", ".."], ["--tag", "contract", "--platforms", "linux/ppc64le"]])
 def test_invalid_build_arguments_do_not_publish(args, tmp_path):
     if not BASH:

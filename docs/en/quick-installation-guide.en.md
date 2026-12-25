@@ -267,7 +267,7 @@ sudo scripts/check-env.sh --config config.env
 sudo scripts/install.sh --config config.env
 ```
 
-> Note: the `./install.sh --eval` one-command mode (random secrets, zero prompts) depends on the compose line's eval support (PR #37) and becomes available once that PR merges.
+> Note: for a quick evaluation, `sudo scripts/install.sh --eval` generates random secrets, certificates, models.yaml and the credential file with zero prompts and uses the bundled database (see Step 3 of that directory's QUICKSTART). Existing files are never overwritten.
 
 - **Verify**:
 
