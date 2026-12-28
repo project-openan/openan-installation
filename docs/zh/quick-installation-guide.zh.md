@@ -276,7 +276,7 @@ sudo scripts/check-env.sh --config config.env
 sudo scripts/install.sh --config config.env
 ```
 
-> ![输入图片说明](figures/icon-note.gif) **注：**<br />一键评估模式 `./install.sh --eval`（随机密钥零交互）依赖compose线的eval支持（PR #37），合并后可用。
+> ![输入图片说明](figures/icon-note.gif) **注：**<br />快速体验可使用一键评估模式 `sudo scripts/install.sh --eval`：零交互自动生成随机密钥、证书、models.yaml与凭证文件，并使用内置数据库（见该目录QUICKSTART Step 3）。已存在的文件不会被覆盖。
 
 - **校验**：
 

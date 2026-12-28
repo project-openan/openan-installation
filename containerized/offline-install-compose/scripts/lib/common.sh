@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
+log_info() { echo "[INFO] $1"; }
+log_warn() { echo "[WARN] $1" >&2; }
+die()      { echo "[ERROR] $1" >&2; exit 1; }
 detect_arch() {
     case "$(uname -m)" in x86_64|amd64) echo amd64 ;; aarch64|arm64) echo arm64 ;; *) echo 'Unsupported architecture' >&2; return 1 ;; esac
 }

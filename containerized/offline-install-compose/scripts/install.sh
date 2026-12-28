@@ -41,9 +41,9 @@ while [ $# -gt 0 ]; do
                 [ -d "$BUNDLE_DIR/pki/signing" ] && \
                     sed -i "s|^REGISTRY_SIGN_DIR=.*|REGISTRY_SIGN_DIR=$BUNDLE_DIR/pki/signing|" "$CONFIG_FILE"
             fi
-            # Print the admin password so the user can log in
-            local admin_pass
-            admin_pass="$(grep '^OC_ADMIN_INITIAL_PASSWORD=' "$BUNDLE_DIR/orchestration.env" 2>/dev/null | cut -d= -f2-)"
+            # Print the admin password so the user can log in. Not 'local': this is
+            # not a function, and with pipefail a missing line must not stop the run.
+            admin_pass="$(grep '^OC_ADMIN_INITIAL_PASSWORD=' "$BUNDLE_DIR/orchestration.env" 2>/dev/null | cut -d= -f2- || true)"
             [ -n "$admin_pass" ] && log_info "Admin login password: $admin_pass"
             log_info "Evaluation configuration applied"
             shift ;;
