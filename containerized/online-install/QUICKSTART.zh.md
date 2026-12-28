@@ -45,8 +45,8 @@ cd containerized/online-install
     - *外部SQL*：类型/主机/端口；类型原样透传给服务——服务侧必须支持；库与用户需已存在。
   - **存储**（不询问）—— 自动选用集群默认StorageClass，没有时自动回退为节点固定的本地hostPath PV（单节点）。
   - **HTTPS入口**（不询问）—— 启用HTTPS时，向导自动探测对外入口：MetalLB池已分配VIP时用VIP（访问 `https://<VIP>/`），否则用首个节点IP（按下文NodePort方式切换后访问 `https://<节点-IP>:30443/`）。两个地址都会签入证书SAN，入口IP作为Ingress host（chart渲染catch-all规则——Kubernetes的rules[]拒绝IP主机）。基于域名的路由保留给生产环境的审核values。
-  - **秘密处理** —— 秘密仅经kubectl stdin写入Kubernetes Secret；向导只生成非秘密的 `deployment.generated.json`，不覆盖已有文件或Secret；失败时打印具体原因（不含秘密值）。
-  - **中途失败？** 直接重跑向导即可：上一次运行创建的Secret/ConfigMap带 `openan-online-installer` 标签，会被识别并复用——本次运行输入的值不会生效（如需更改凭证，请先删除对应Secret）——而向导之外创建的对象仍会被拒绝。向导重跑且 `deployment.generated.json` 已存在时，会询问是否重新生成（默认保留文件并打印 `--values` 重部署命令）。
+  - **秘密处理** —— 秘密仅经kubectl stdin写入Kubernetes Secret；向导只生成非秘密的 `deployment.generated.json`，不覆盖已有文件或Secret（唯一例外：重跑时选择配置LLM会更新LLM设置，见 [安装后修改LLM设置](#安装后修改llm设置)）；失败时打印具体原因（不含秘密值）。
+  - **中途失败？** 直接重跑向导即可：上一次运行创建的Secret/ConfigMap带 `openan-online-installer` 标签，会被识别并复用——本次运行输入的值不会生效（如需更改凭证，请先删除对应Secret；第4步回答 `now` 时的LLM设置除外）——而向导之外创建的对象仍会被拒绝。向导重跑且 `deployment.generated.json` 已存在时，会询问是否重新生成（默认保留文件并打印 `--values` 重部署命令）。
 
 - **[4/4] 部署**
   - 先打印非秘密的部署汇总（release/命名空间、组件、镜像tag、SQL、存储、模型、签名、Ingress host），确认后才执行 `helm upgrade --install --wait`。
@@ -98,6 +98,19 @@ kubectl -n ingress-nginx patch svc ingress-nginx-controller --type json -p '[
 ```
 
 快速测试或内部开发拿不到可路由IP段时，优先本方案或NodePort回退，不要在无二层支持的网段强行配置MetalLB L2模式。
+
+## 安装后修改LLM设置
+
+如需修改对话模型、其URL或API key（例如轮换key），重跑向导：
+
+1. 以相同的release与命名空间运行 `bash containerized/online-install/install.sh`，询问是否重新生成 `deployment.generated.json` 时回答 `yes`。
+2. 第4步回答 `now`，输入新的设置（如使用embed/rerank与A2A-T模型，也一并输入）。
+3. 第5步打印所做的修改：
+   - 模型ConfigMap `<release>-rc-models` 与 `<release>-oc-models` 写入新的模型与URL；
+   - 运行时Secret `<release>-rc-runtime` 与 `<release>-oc-runtime` 写入新的key。只修改LLM key（`LLM_CHAT_API_KEY`、`LLM_EMBED_API_KEY`、`LLM_RERANK_API_KEY`、`A2AT_LLM_API_KEY`）；本次未配置的模型对应的LLM key会被删除。集成密钥、注册中心访问token、管理员初始密码与数据库密码保持不变：本次为它们输入的值不会生效。
+4. 部署汇总显示 `LLM settings: updated for ...`。部署时这些Pod会重启（向导设置Pod注解 `openan-online-installer/llm-settings-updated`），服务即使用新的设置。如取消部署，新设置已写入；用打印的 `--values` 重部署命令即可重启Pod。
+
+第4步回答 `skip` 时，这些Secret与ConfigMap保持不变，但新生成的values不再引用模型ConfigMap，服务将使用chart的占位模型。如需保持LLM可用，请回答 `now`。API key从不打印。
 
 ## HTTPS部署
 

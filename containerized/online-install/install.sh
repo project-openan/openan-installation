@@ -523,6 +523,7 @@ TAG_FRONTEND="-"
 SIGNING="-"
 MODELS_RC="-"
 MODELS_OC="-"
+LLM_UPDATED="-"
 PG_SECRET="-"
 STORAGE_NODE=""
 while read -r key value; do
@@ -538,6 +539,7 @@ while read -r key value; do
         signing) SIGNING="$value" ;;
         models_rc) MODELS_RC="$value" ;;
         models_oc) MODELS_OC="$value" ;;
+        llm_updated) LLM_UPDATED="$value" ;;
         pg_secret) PG_SECRET="$value" ;;
         db_bundled) DB_BUNDLED="$value" ;;
         db_type) DB_TYPE="$value" ;;
@@ -559,6 +561,11 @@ for comp in ("registry", "orchestration", "frontend"):
 print("signing", ((values.get("registry") or {}).get("signing") or {}).get("mode") or "-")
 print("models_rc", (values.get("registry") or {}).get("modelsConfigMap") or "-")
 print("models_oc", (values.get("orchestration") or {}).get("modelsConfigMap") or "-")
+# configure.py marks the components whose LLM settings a re-run changed.
+updated = [comp for comp in ("registry", "orchestration")
+           if "openan-online-installer/llm-settings-updated" in
+           (((values.get(comp) or {}).get("podAnnotations")) or {})]
+print("llm_updated", ",".join(updated) or "-")
 database = values.get("database") or {}
 print("pg_secret", database.get("existingSecret") or "-")
 print("db_bundled", str(bool(database.get("bundled", True))).lower())
@@ -594,9 +601,12 @@ else
     echo "  Storage:           cluster-provided StorageClass"
 fi
 echo "  Models:            $MODELS_RC / $MODELS_OC"
+if [ "$LLM_UPDATED" != "-" ]; then
+    echo "  LLM settings:      updated for $LLM_UPDATED (these pods restart on deploy)"
+fi
 echo "  Signing:           $SIGNING"
 echo "  Ingress host:      ${INGRESS_HOST:-<empty: direct LB-IP access>}"
-echo "  Note: Secrets/ConfigMaps are already created; cancelling keeps them."
+echo "  Note: Secrets/ConfigMaps are already created or updated; cancelling keeps them."
 echo "=========================================="
 if ! ask_yes_no "Deploy with this configuration?" "yes"; then
     log_info "Deployment cancelled. Values kept at: $VALUES"

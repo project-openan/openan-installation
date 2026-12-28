@@ -44,8 +44,8 @@ prompt (`--tag` with `--registry-release` and `--orchestration-release`,
     - *external SQL*: type/host/port; the type passes through to the services verbatim, so the services must support it; the databases/users must already exist.
   - **Storage** (not asked) — picks the cluster's default StorageClass and falls back automatically to node-pinned local hostPath PVs (single-node) when none exists.
   - **HTTPS entry** (not asked) — with HTTPS enabled, the wizard discovers the external entry automatically: the ingress-nginx LoadBalancer VIP when a MetalLB pool assigned one (access `https://<VIP>/`), otherwise the first node IP (access `https://<node-IP>:<NodePort>/` after the NodePort patch below). Both addresses are signed into the certificate SAN and the entry IP becomes the Ingress host (the chart renders a catch-all rule — Kubernetes rejects IP hosts in rules[]). DNS-name routing stays a reviewed-values feature for production.
-  - **Secret handling** — secrets go only to Kubernetes Secrets via kubectl stdin; the wizard writes just the non-secret `deployment.generated.json` and never overwrites existing files or Secrets. Failures print the concrete reason (never secret values).
-  - **Interrupted run?** Simply re-run the wizard: Secrets/ConfigMaps from the previous run are labelled `openan-online-installer` and reused — entries made on the re-run are NOT applied (delete a Secret first to change a credential) — while objects created outside the wizard are still refused. Re-running when `deployment.generated.json` already exists asks whether to regenerate it (default keeps the file and prints the `--values` re-deploy command).
+  - **Secret handling** — secrets go only to Kubernetes Secrets via kubectl stdin; the wizard writes just the non-secret `deployment.generated.json` and never overwrites existing files or Secrets (the one exception: a re-run that configures the LLM updates the LLM settings, see [Change the LLM settings after installation](#change-the-llm-settings-after-installation)). Failures print the concrete reason (never secret values).
+  - **Interrupted run?** Simply re-run the wizard: Secrets/ConfigMaps from the previous run are labelled `openan-online-installer` and reused — entries made on the re-run are NOT applied (delete a Secret first to change a credential), except the LLM settings of step 4 when answered with `now` — while objects created outside the wizard are still refused. Re-running when `deployment.generated.json` already exists asks whether to regenerate it (default keeps the file and prints the `--values` re-deploy command).
 
 - **[4/4] Deploy**
   - Prints a non-secret deployment summary (release/namespace, components, image tags, SQL, storage, models, signing, ingress host) and asks for confirmation before running `helm upgrade --install --wait`.
@@ -100,6 +100,19 @@ kubectl -n ingress-nginx patch svc ingress-nginx-controller --type json -p '[
 
 For quick testing or internal development without a routable pool, prefer
 this or the NodePort fallback over forcing MetalLB L2 mode.
+
+## Change the LLM settings after installation
+
+To change the chat model, its URL or its API key (for example to rotate the key), re-run the wizard:
+
+1. Run `bash containerized/online-install/install.sh` with the same release and namespace, and answer `yes` when it asks to regenerate `deployment.generated.json`.
+2. In step 4 answer `now` and enter the new settings (and the embed/rerank and A2A-T models, if you use them).
+3. Step 5 prints what it changed:
+   - the models ConfigMaps `<release>-rc-models` and `<release>-oc-models` get the new model and URL;
+   - the runtime Secrets `<release>-rc-runtime` and `<release>-oc-runtime` get the new keys. Only the LLM keys change (`LLM_CHAT_API_KEY`, `LLM_EMBED_API_KEY`, `LLM_RERANK_API_KEY`, `A2AT_LLM_API_KEY`); an LLM key for a model not configured in this run is removed. The integration keys, the registry access token, the admin initial password and the database password are kept: values entered for them in this run are not applied.
+4. The deployment summary shows `LLM settings: updated for ...`. Deploying restarts those pods (the wizard sets the pod annotation `openan-online-installer/llm-settings-updated`), so the services use the new settings. If you cancel, the new settings are already stored; the printed `--values` redeploy command restarts the pods.
+
+Answering `skip` in step 4 leaves these Secrets and ConfigMaps as they are, but the new values file then does not reference the models ConfigMaps, so the services use the chart's placeholder models. Answer `now` to keep a working LLM. API keys are never printed.
 
 ## HTTPS deployment
 
