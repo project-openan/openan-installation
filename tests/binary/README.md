@@ -123,10 +123,11 @@ the raw one. A script under `binary/` without any coverage data is listed as
 `no data` and makes either gate fail. `--uncovered <script>` lists the reachable
 lines that no case executed.
 
-## Function, branch and "class" metrics
+## Function and branch metrics
 
 kcov's bash engine records line hits only, so the other dimensions are derived
-from those hits plus the source by `metrics.py`:
+from those hits plus the source by `metrics.py`. It reports reachable lines,
+functions and branch (decision edge) coverage:
 
 ```bash
 python3 tests/binary/metrics.py \
@@ -134,16 +135,28 @@ python3 tests/binary/metrics.py \
     --repo-root . [--json metrics.json]
 ```
 
+* **lines** — reachable lines only: everything kcov attributes to the script
+  minus here-document bodies;
 * **functions** — a function is covered when at least one line kcov attributes
   to its body was executed (the definition line runs when the function is
   defined, so it is ignored);
-* **branch arms** — an approximation: every syntactic arm (then / else / case
-  arm / loop body) is one branch and counts as covered when at least one
-  attributed line in it ran. This is arm coverage, not edge coverage, and
-  implicit "no else" outcomes are not counted;
-* **classes** — bash has no classes, so every script is one unit; the script
-  reports how many scripts have any covered line and how many have every
-  reachable line covered.
+* **branches** — decision edges, derived from kcov's per-line hit counts:
+  * an `if` / `elif` is two edges. The true edge is covered when its then-arm
+    ran; the false edge when control reached the next `elif`, or its `else` arm
+    ran, or — for a chain that ends in `fi` — the condition was evaluated more
+    often than the arm was entered;
+  * a `while` / `until` loop is two edges: the body edge (the body ran) and the
+    exit edge (the condition was evaluated more often than the body was
+    entered). A `for` loop's "zero iterations" edge can only be proven when its
+    body never ran;
+  * a `case` has one edge per written arm plus, when no catch-all arm exists, an
+    implicit "nothing matched" edge, covered when the case was evaluated more
+    often than all arms together were entered.
+
+  `&&` / `||` short-circuits are not counted, and a decision whose lines kcov
+  never attributed is skipped. Because the numbers come from line hit counts
+  rather than from instrumentation, they are an approximation of true branch
+  coverage; bashcov would be the instrumented alternative.
 
 Known limits of the numbers:
 

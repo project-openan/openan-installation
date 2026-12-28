@@ -3,21 +3,30 @@
 
 usage: metrics.py --coverage-root DIR --repo-root DIR [--json FILE]
 
-kcov's bash engine only records line hits, so this script derives the other
-dimensions from those hits plus the source:
+kcov's bash engine only records line hits, so the other dimensions are derived
+from those hits plus the source:
 
-* lines      raw (every line kcov attributes) and reachable (here-document
-             bodies removed, bash never executes them);
+* lines      reachable lines only: every line kcov attributes to the script
+             minus the bodies of here-documents, which bash never executes;
 * functions  a function counts as covered when at least one line kcov
              attributes to its *body* was executed (the definition line itself
-             is executed when the function is defined, so it is ignored);
-* branches   an approximation: every syntactic arm (then / else / case arm /
-             loop body) is one branch, and it counts as covered when at least
-             one line kcov attributes to it was executed. kcov does not
-             instrument bash decisions, so this is arm coverage, not edge
-             coverage, and implicit "no else" outcomes are not counted;
-* classes    bash has no classes; every script is reported as one unit, with
-             "any line covered" and "all reachable lines covered" counts.
+             runs when the function is defined, so it is ignored);
+* branches   decision (edge) coverage, derived from kcov's per-line hit counts:
+             - an `if` / `elif` is two edges: the true edge is covered when its
+               then-arm ran, the false edge when control reached the next
+               `elif`, or its `else` arm ran, or - for a chain that ends in
+               `fi` - the condition was evaluated more often than the arm was
+               entered;
+             - a `while` / `until` loop is two edges: the body edge (the body
+               ran) and the exit edge (the condition was evaluated more often
+               than the body was entered); a `for` loop's "zero iterations"
+               edge can only be proven when its body never ran;
+             - a `case` has one edge per written arm plus, when no catch-all
+               arm exists, an implicit "nothing matched" edge, which is covered
+               when the case was evaluated more often than all arms together
+               were entered.
+             `&&` / `||` short-circuits are not counted, and a decision whose
+             lines kcov never attributed is skipped.
 
 A line belongs to the executable set only if kcov attributed it to the script,
 so here-document bodies and comments never inflate the denominators.
@@ -36,7 +45,7 @@ FUNC_DEF = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\)")
 FUNC_DEF_FUNCTION = re.compile(r"^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
 SEGMENT_SPLIT = re.compile(r";|&&|\|\||\||\{|\}|\(|\)")
 FIRST_WORD = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)")
-CASE_ARM_HEADER = re.compile(r"^[^()#]*\)")
+CASE_ARM_HEADER = re.compile(r"^([^()#]*)\)")
 
 
 def read_source(path):
@@ -92,8 +101,7 @@ def function_regions(source, heredoc):
             opener = "{" if following.startswith("{") else "(" if following.startswith("(") else None
         closer = "}" if opener == "{" else ")"
         tail_stripped = tail.rstrip()
-        if opener and tail_stripped.endswith(closer) and tail_stripped.count(closer) >= 1:
-            # one-line function: definition and body share the line
+        if opener and tail_stripped.endswith(closer):
             regions.append((name, number, number, True))
             index += 1
             continue
@@ -109,21 +117,31 @@ def function_regions(source, heredoc):
     return regions
 
 
-def branch_arms(source, heredoc):
-    """[(kind, start, end)] — syntactic arms, 1-based inclusive lines."""
-    arms = []
+def _close_region(context, lineno, include_closer):
+    """Close the region a context currently has open at `lineno`."""
+    opened = context.get("open")
+    if not opened:
+        return
+    start = opened["start"]
+    if lineno <= start:
+        end = start
+    else:
+        end = lineno if include_closer else lineno - 1
+    end = max(start, min(end, len(context["_source"])))
+    if context["type"] == "case":
+        context["arms"].append((start, end, opened.get("text", "")))
+    else:
+        context["cur"][opened["kind"]] = (start, end)
+    context["open"] = None
+
+
+def branch_decisions(source, heredoc):
+    """Decisions with their arms, for the edge computation."""
+    decisions = []
     stack = []
 
-    def close_arm(lineno):
-        if not stack:
-            return
-        context = stack[-1]
-        start = context.get("arm")
-        if start is None:
-            return
-        end = lineno if lineno >= start else start
-        arms.append((context.get("arm_kind", "arm"), start, min(end, len(source))))
-        context["arm"] = None
+    def top():
+        return stack[-1] if stack else None
 
     for number, raw in enumerate(source, start=1):
         if number in heredoc:
@@ -141,63 +159,226 @@ def branch_arms(source, heredoc):
             words.append(found.group(1) if found else None)
 
         for word in words:
+            context = top()
             if word == "if":
-                stack.append({"kind": "if", "arm": None, "arm_kind": "then"})
+                decision = {
+                    "kind": "if",
+                    "line": number,
+                    "header_end": number,
+                    "arm": None,
+                    "else": None,
+                    "next": None,
+                }
+                stack.append({
+                    "type": "if",
+                    "decisions": [decision],
+                    "cur": decision,
+                    "open": None,
+                    "_source": source,
+                })
             elif word == "elif":
-                close_arm(number)
-                stack.append({"kind": "if", "arm": None, "arm_kind": "then"})
+                if context and context["type"] == "if":
+                    _close_region(context, number, False)
+                    decision = {
+                        "kind": "elif",
+                        "line": number,
+                        "header_end": number,
+                        "arm": None,
+                        "else": None,
+                        "next": None,
+                    }
+                    context["cur"]["next"] = decision
+                    context["decisions"].append(decision)
+                    context["cur"] = decision
+                else:
+                    decision = {
+                        "kind": "if",
+                        "line": number,
+                        "header_end": number,
+                        "arm": None,
+                        "else": None,
+                        "next": None,
+                    }
+                    stack.append({
+                        "type": "if",
+                        "decisions": [decision],
+                        "cur": decision,
+                        "open": None,
+                        "_source": source,
+                    })
             elif word == "then":
-                if stack and stack[-1]["kind"] == "if" and stack[-1]["arm"] is None:
+                if context and context["type"] == "if" and context["open"] is None:
                     last = re.search(r"\bthen\s*$", stripped) is not None
-                    stack[-1]["arm_kind"] = "then"
-                    stack[-1]["arm"] = number + 1 if last else number
+                    context["cur"]["header_end"] = number
+                    context["open"] = {"kind": "arm", "start": number + 1 if last else number}
             elif word == "else":
-                close_arm(number)
-                if stack:
+                if context and context["type"] == "if":
+                    _close_region(context, number, False)
                     last = re.search(r"\belse\s*$", stripped) is not None
-                    stack[-1]["arm_kind"] = "else"
-                    stack[-1]["arm"] = number + 1 if last else number
+                    context["open"] = {"kind": "else", "start": number + 1 if last else number}
             elif word == "fi":
-                close_arm(number)
-                if stack:
+                if context and context["type"] == "if":
+                    _close_region(context, number, False)
+                    decisions.extend(context["decisions"])
                     stack.pop()
             elif word in ("while", "until", "for"):
-                stack.append({"kind": "loop", "arm": None, "arm_kind": "loop-body"})
+                decision = {
+                    "kind": "loop",
+                    "loop_word": word,
+                    "line": number,
+                    "header_end": number,
+                    "body": None,
+                }
+                stack.append({
+                    "type": "loop",
+                    "decisions": [decision],
+                    "cur": decision,
+                    "open": None,
+                    "_source": source,
+                })
             elif word == "do":
-                if stack and stack[-1]["kind"] == "loop" and stack[-1]["arm"] is None:
+                if context and context["type"] == "loop" and context["open"] is None:
                     last = re.search(r"\bdo\s*$", stripped) is not None
-                    stack[-1]["arm"] = number + 1 if last else number
+                    context["cur"]["header_end"] = number
+                    context["open"] = {"kind": "body", "start": number + 1 if last else number}
             elif word == "done":
-                close_arm(number)
-                if stack:
+                if context and context["type"] == "loop":
+                    _close_region(context, number, False)
+                    decisions.extend(context["decisions"])
                     stack.pop()
             elif word == "case":
-                stack.append({"kind": "case", "arm": None, "arm_kind": "case-arm"})
+                stack.append({
+                    "type": "case",
+                    "line": number,
+                    "header_end": number,
+                    "arms": [],
+                    "open": None,
+                    "_source": source,
+                })
             elif word == "esac":
-                close_arm(number)
-                if stack:
+                if context and context["type"] == "case":
+                    _close_region(context, number, False)
+                    has_default = any(
+                        any(alternative.strip() == "*"
+                            for alternative in text.split("|"))
+                        for _start, _end, text in context["arms"]
+                    )
+                    decisions.append({
+                        "kind": "case",
+                        "line": context["line"],
+                        "header_end": context["header_end"],
+                        "arms": context["arms"],
+                        "has_default": has_default,
+                    })
                     stack.pop()
 
-        if stack and stack[-1]["kind"] == "case":
-            context = stack[-1]
-            is_header = bool(CASE_ARM_HEADER.match(stripped)) and "case" not in stripped
+        context = top()
+        if context and context["type"] == "case":
+            header_match = CASE_ARM_HEADER.match(stripped)
+            is_header = bool(header_match) and "case" not in stripped
             has_terminator = ";;" in stripped
             if is_header:
-                close_arm(number)
+                _close_region(context, number, False)
+                text = header_match.group(1)
                 if has_terminator:
-                    arms.append(("case-arm", number, number))
-                    context["arm"] = None
+                    context["arms"].append((number, number, text))
+                    context["open"] = None
                 else:
-                    context["arm_kind"] = "case-arm"
-                    context["arm"] = number + 1
+                    context["open"] = {"kind": "arm", "start": number + 1, "text": text}
             elif has_terminator:
-                close_arm(number)
+                _close_region(context, number, True)
 
-    for context in stack:
-        start = context.get("arm")
-        if start is not None:
-            arms.append((context.get("arm_kind", "arm"), start, len(source)))
-    return arms
+    # contexts left open at end of file: close them at the last line
+    while stack:
+        context = stack.pop()
+        _close_region(context, len(source), False)
+        if context["type"] == "case":
+            has_default = any(
+                any(alternative.strip() == "*" for alternative in text.split("|"))
+                for _start, _end, text in context["arms"]
+            )
+            decisions.append({
+                "kind": "case",
+                "line": context["line"],
+                "header_end": context["header_end"],
+                "arms": context["arms"],
+                "has_default": has_default,
+            })
+        else:
+            decisions.extend(context["decisions"])
+    return decisions
+
+
+def attributed(lines, region, heredoc):
+    if not region:
+        return []
+    start, end = region
+    return [number for number in range(start, end + 1)
+            if number in lines and number not in heredoc]
+def any_hit(lines, region, heredoc):
+    return any(lines[number] > 0 for number in attributed(lines, region, heredoc))
+
+
+def entry_hits(lines, region, heredoc):
+    for number in attributed(lines, region, heredoc):
+        return lines[number]
+    return 0
+
+
+def max_hits(lines, region, heredoc):
+    values = [lines[number] for number in attributed(lines, region, heredoc)]
+    return max(values) if values else 0
+
+
+def decision_edges(decision, lines, heredoc):
+    """[(edge name, covered)] for one decision, or [] when unmeasurable."""
+    kind = decision["kind"]
+    header = (decision["line"], decision.get("header_end") or decision["line"])
+
+    if kind in ("if", "elif"):
+        arm = decision.get("arm")
+        else_region = decision.get("else")
+        nxt = decision.get("next")
+        regions = [header, arm, else_region]
+        if nxt:
+            regions.append((nxt["line"], nxt.get("header_end") or nxt["line"]))
+        if not any(attributed(lines, region, heredoc) for region in regions):
+            return []
+        true_covered = any_hit(lines, arm, heredoc)
+        if nxt:
+            next_header = (nxt["line"], nxt.get("header_end") or nxt["line"])
+            false_covered = max_hits(lines, next_header, heredoc) > 0
+        elif else_region:
+            false_covered = any_hit(lines, else_region, heredoc)
+        else:
+            false_covered = max_hits(lines, header, heredoc) > entry_hits(lines, arm, heredoc)
+        return [("true", true_covered), ("false", false_covered)]
+
+    if kind == "loop":
+        body = decision.get("body")
+        if not any(attributed(lines, region, heredoc) for region in (header, body)):
+            return []
+        body_covered = any_hit(lines, body, heredoc)
+        header_hits = max_hits(lines, header, heredoc)
+        entry = entry_hits(lines, body, heredoc)
+        if decision["loop_word"] in ("while", "until"):
+            exit_covered = header_hits > entry
+        else:
+            exit_covered = header_hits > 0 and entry == 0
+        return [("body", body_covered), ("exit", exit_covered)]
+
+    if kind == "case":
+        arms = decision["arms"]
+        regions = [header] + [(start, end) for start, end, _text in arms]
+        if not any(attributed(lines, region, heredoc) for region in regions):
+            return []
+        edges = [("arm", any_hit(lines, (start, end), heredoc)) for start, end, _text in arms]
+        if not decision["has_default"]:
+            entered = sum(entry_hits(lines, (start, end), heredoc) for start, end, _text in arms)
+            edges.append(("default", max_hits(lines, header, heredoc) > entered))
+        return edges
+
+    return []
 
 
 def load_hits(coverage_root):
@@ -241,15 +422,6 @@ def script_paths(repo_root):
     return sorted(found)
 
 
-def covered_lines(lines, start, end):
-    """Executable lines kcov attributes to [start, end] that were executed."""
-    return [number for number in range(start, end + 1) if lines.get(number, 0) > 0]
-
-
-def attributed_lines(lines, start, end):
-    return [number for number in range(start, end + 1) if number in lines]
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--coverage-root", required=True)
@@ -265,17 +437,12 @@ def main():
 
     rows = []
     totals = {
-        "raw_covered": 0,
-        "raw_lines": 0,
         "reach_covered": 0,
         "reach_lines": 0,
         "functions": 0,
         "functions_covered": 0,
-        "arms": 0,
-        "arms_covered": 0,
-        "files": 0,
-        "files_any": 0,
-        "files_full": 0,
+        "branches": 0,
+        "branches_covered": 0,
     }
 
     for rel in scripts:
@@ -283,8 +450,6 @@ def main():
         heredoc = heredoc_body_lines(source)
         lines = hits_by_file.get(rel, {})
 
-        raw_lines = len(lines)
-        raw_covered = sum(1 for hits in lines.values() if hits > 0)
         reach = {number: hits for number, hits in lines.items() if number not in heredoc}
         reach_lines = len(reach)
         reach_covered = sum(1 for hits in reach.values() if hits > 0)
@@ -293,115 +458,79 @@ def main():
         measurable = 0
         functions_covered = 0
         for _name, start, end, one_line in functions:
-            if one_line:
-                attributed = attributed_lines(lines, start, start)
-                if not attributed:
-                    continue
-                measurable += 1
-                if any(lines.get(number, 0) > 0 for number in attributed):
-                    functions_covered += 1
-                continue
-            attributed = [number for number in attributed_lines(lines, start, end)
-                          if number not in heredoc]
-            if not attributed:
+            region = (start, start) if one_line else (start, end)
+            body_lines = attributed(lines, region, heredoc)
+            if not body_lines:
                 continue
             measurable += 1
-            if any(lines.get(number, 0) > 0 for number in attributed):
+            if any(lines[number] > 0 for number in body_lines):
                 functions_covered += 1
 
-        arms = branch_arms(source, heredoc)
-        arms_total = 0
-        arms_covered = 0
-        for _kind, start, end in arms:
-            attributed = [number for number in attributed_lines(lines, start, end)
-                          if number not in heredoc]
-            if not attributed:
-                continue
-            arms_total += 1
-            if any(lines.get(number, 0) > 0 for number in attributed):
-                arms_covered += 1
+        branches = 0
+        branches_covered = 0
+        for decision in branch_decisions(source, heredoc):
+            edges = decision_edges(decision, lines, heredoc)
+            branches += len(edges)
+            branches_covered += sum(1 for _name, covered in edges if covered)
 
         rows.append({
             "script": rel,
-            "raw_covered": raw_covered,
-            "raw_lines": raw_lines,
             "reach_covered": reach_covered,
             "reach_lines": reach_lines,
             "functions": measurable,
             "functions_covered": functions_covered,
-            "arms": arms_total,
-            "arms_covered": arms_covered,
-            "any_covered": raw_covered > 0,
-            "fully_covered": reach_lines > 0 and reach_covered == reach_lines,
+            "branches": branches,
+            "branches_covered": branches_covered,
         })
 
-        totals["raw_covered"] += raw_covered
-        totals["raw_lines"] += raw_lines
         totals["reach_covered"] += reach_covered
         totals["reach_lines"] += reach_lines
         totals["functions"] += measurable
         totals["functions_covered"] += functions_covered
-        totals["arms"] += arms_total
-        totals["arms_covered"] += arms_covered
-        totals["files"] += 1
-        totals["files_any"] += 1 if raw_covered > 0 else 0
-        totals["files_full"] += 1 if reach_lines > 0 and reach_covered == reach_lines else 0
+        totals["branches"] += branches
+        totals["branches_covered"] += branches_covered
 
     def percent(covered, total):
         return 100.0 * covered / total if total else 0.0
 
-    header = (
-        f"{'script':<38} {'lines':>16} {'reachable':>16} "
-        f"{'functions':>16} {'branch arms':>16}"
-    )
-    print(header)
+    print(f"{'script':<38} {'lines':>18} {'functions':>18} {'branches':>18}")
     for row in rows:
         print(
             f"{row['script']:<38} "
-            f"{row['raw_covered']:>7}/{row['raw_lines']:<8}"
-            f"{percent(row['raw_covered'], row['raw_lines']):>6.1f}% "
             f"{row['reach_covered']:>7}/{row['reach_lines']:<8}"
             f"{percent(row['reach_covered'], row['reach_lines']):>6.1f}% "
             f"{row['functions_covered']:>7}/{row['functions']:<8}"
             f"{percent(row['functions_covered'], row['functions']):>6.1f}% "
-            f"{row['arms_covered']:>7}/{row['arms']:<8}"
-            f"{percent(row['arms_covered'], row['arms']):>6.1f}%"
+            f"{row['branches_covered']:>7}/{row['branches']:<8}"
+            f"{percent(row['branches_covered'], row['branches']):>6.1f}%"
         )
     print(
         f"{'TOTAL':<38} "
-        f"{totals['raw_covered']:>7}/{totals['raw_lines']:<8}"
-        f"{percent(totals['raw_covered'], totals['raw_lines']):>6.1f}% "
         f"{totals['reach_covered']:>7}/{totals['reach_lines']:<8}"
         f"{percent(totals['reach_covered'], totals['reach_lines']):>6.1f}% "
         f"{totals['functions_covered']:>7}/{totals['functions']:<8}"
         f"{percent(totals['functions_covered'], totals['functions']):>6.1f}% "
-        f"{totals['arms_covered']:>7}/{totals['arms']:<8}"
-        f"{percent(totals['arms_covered'], totals['arms']):>6.1f}%"
+        f"{totals['branches_covered']:>7}/{totals['branches']:<8}"
+        f"{percent(totals['branches_covered'], totals['branches']):>6.1f}%"
     )
     print()
-    print(
-        f"classes (bash has none; one unit per script): "
-        f"{totals['files_any']}/{totals['files']} scripts with any covered line "
-        f"({percent(totals['files_any'], totals['files']):.1f}%), "
-        f"{totals['files_full']}/{totals['files']} with every reachable line covered "
-        f"({percent(totals['files_full'], totals['files']):.1f}%)"
-    )
-    print("branch arms are an approximation: then/else/case-arm/loop-body arms, "
-          "not instrumented decisions")
+    print("lines     = reachable lines: kcov-attributed lines minus here-document bodies")
+    print("functions = at least one attributed body line executed")
+    print("branches  = decision edges derived from kcov hit counts "
+          "(if/elif, loops, case arms and the implicit no-match edge)")
 
     if args.json:
         payload = {
             "files": rows,
             "total": {
                 **totals,
-                "raw_percent": round(percent(totals["raw_covered"], totals["raw_lines"]), 2),
-                "reach_percent": round(percent(totals["reach_covered"], totals["reach_lines"]), 2),
+                "line_percent": round(percent(totals["reach_covered"], totals["reach_lines"]), 2),
                 "function_percent": round(
                     percent(totals["functions_covered"], totals["functions"]), 2
                 ),
-                "branch_percent": round(percent(totals["arms_covered"], totals["arms"]), 2),
-                "class_any_percent": round(percent(totals["files_any"], totals["files"]), 2),
-                "class_full_percent": round(percent(totals["files_full"], totals["files"]), 2),
+                "branch_percent": round(
+                    percent(totals["branches_covered"], totals["branches"]), 2
+                ),
             },
         }
         with open(args.json, "w", encoding="utf-8") as stream:
