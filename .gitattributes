@@ -1,1 +1,3 @@
 *.sh text eol=lf
+# The test tooling runs inside Linux containers (python, Dockerfile, shell).
+tests/binary/** text eol=lf
