@@ -428,6 +428,56 @@ fi
 # a previous uninstall or manual cleanup may have deleted the IPAddressPool while
 # leaving the MetalLB deployment intact, which would strand LoadBalancer services
 # in <pending> forever.
+# Issue #81: the IPAddressPool and L2Advertisement are checked by MetalLB's
+# validating webhook, which the controller pod serves. The CRDs exist as soon
+# as the manifest is applied, but the webhook refuses connections until the
+# controller is running, so on a fresh cluster the first apply failed with
+# "connection refused". Wait for the controller (the v0.16.1 manifest names
+# the deployment "controller"), then retry the apply while the webhook
+# endpoint catches up.
+apply_metallb_pool() {
+    local pool="$1" attempt out=""
+    local tries="${METALLB_POOL_APPLY_TRIES:-12}" delay="${METALLB_POOL_APPLY_DELAY:-5}"
+    if kubectl -n metallb-system get deployment controller >/dev/null 2>&1; then
+        log_info "Waiting for the MetalLB controller (up to 180s)"
+        if ! kubectl -n metallb-system rollout status deployment/controller --timeout=180s; then
+            log_warn "MetalLB controller not ready after 180s; trying the pool anyway"
+        fi
+    fi
+    for attempt in $(seq 1 "$tries"); do
+        if out="$(kubectl apply -f - 2>&1 <<EOF
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: openan-pool
+  namespace: metallb-system
+spec:
+  addresses:
+  - ${pool}
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: openan-l2
+  namespace: metallb-system
+spec:
+  ipAddressPools:
+  - openan-pool
+EOF
+)"; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+        if [ "$attempt" -lt "$tries" ]; then
+            log_warn "MetalLB webhook not ready yet (attempt $attempt/$tries), retrying in ${delay}s"
+            sleep "$delay"
+        fi
+    done
+    printf '%s\n' "$out" >&2
+    log_error "Could not create the MetalLB pool after $tries attempts; check 'kubectl -n metallb-system get pods' and re-run"
+    exit 1
+}
+
 METALLB_POOL_CFG=""
 if kubectl get ipaddresspool openan-pool -n metallb-system >/dev/null 2>&1; then
     log_info "MetalLB pool openan-pool already exists, skipping pool configuration"
@@ -457,25 +507,7 @@ else
     fi
     if [ -n "$METALLB_POOL_CFG" ]; then
         log_info "Configuring MetalLB pool: $METALLB_POOL_CFG"
-        kubectl apply -f - <<EOF
-apiVersion: metallb.io/v1beta1
-kind: IPAddressPool
-metadata:
-  name: openan-pool
-  namespace: metallb-system
-spec:
-  addresses:
-  - ${METALLB_POOL_CFG}
----
-apiVersion: metallb.io/v1beta1
-kind: L2Advertisement
-metadata:
-  name: openan-l2
-  namespace: metallb-system
-spec:
-  ipAddressPools:
-  - openan-pool
-EOF
+        apply_metallb_pool "$METALLB_POOL_CFG"
     else
         log_warn "No MetalLB pool configured; LoadBalancer IPs stay pending on bare metal"
     fi
