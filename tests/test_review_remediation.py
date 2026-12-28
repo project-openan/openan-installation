@@ -1309,7 +1309,47 @@ def test_issue75_wizard_rerun_with_llm_skip_keeps_previous_objects(tmp_path, mon
     assert not cluster.writes("replace") and not cluster.writes("create")
     values = json.loads(output.read_text(encoding="utf-8"))
     assert "podAnnotations" not in values["registry"] and "podAnnotations" not in values["orchestration"]
+    # The previous run's models ConfigMaps stay referenced, so Helm does not
+    # fall back to the chart's placeholder models.
+    assert values["registry"]["modelsConfigMap"] == "openan-rc-models"
+    assert values["orchestration"]["modelsConfigMap"] == "openan-oc-models"
     assert "reusing the previous values" in capsys.readouterr().out
+
+
+def test_wizard_first_install_with_llm_skip_leaves_models_references_empty(tmp_path, monkeypatch):
+    module = wizard()
+    cluster = _FakeCluster()
+    _mock_wizard(
+        monkeypatch, module,
+        asks=["v1.0.0", "v1.0.0"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "auto", "no"],
+        secrets=["PgSecret9!", "AdminPassw0rd!xy"],
+    )
+    monkeypatch.setattr(module.subprocess, "run", cluster.run)
+    output = tmp_path / "values.json"
+    module.configure("openan", "openan", output, tag="tested")
+    values = json.loads(output.read_text(encoding="utf-8"))
+    assert values["registry"]["modelsConfigMap"] == ""
+    assert values["orchestration"]["modelsConfigMap"] == ""
+    assert not any(kind == "configmap" for kind, _ in cluster.objects)
+
+
+def test_wizard_llm_skip_does_not_reference_a_foreign_models_configmap(tmp_path, monkeypatch):
+    module = wizard()
+    cluster = _FakeCluster()
+    cluster.add("configmap", "openan-rc-models", {"models.yaml": "foreign"}, labelled=False)
+    _mock_wizard(
+        monkeypatch, module,
+        asks=["v1.0.0", "v1.0.0"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "auto", "no"],
+        secrets=["PgSecret9!", "AdminPassw0rd!xy"],
+    )
+    monkeypatch.setattr(module.subprocess, "run", cluster.run)
+    output = tmp_path / "values.json"
+    module.configure("openan", "openan", output, tag="tested")
+    values = json.loads(output.read_text(encoding="utf-8"))
+    assert values["registry"]["modelsConfigMap"] == ""
+    assert cluster.objects[("configmap", "openan-rc-models")]["data"] == {"models.yaml": "foreign"}
 
 
 def test_issue75_pod_annotations_restart_the_services_on_upgrade():

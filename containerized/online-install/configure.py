@@ -121,9 +121,10 @@ _FOREIGN_HINTS = {"secret": "use reviewed values for upgrades instead of overwri
                   "configmap": "use existing references for upgrades"}
 
 
-def _wizard_owned(kind, namespace, name):
+def _wizard_owned(kind, namespace, name, foreign_ok=False):
     """False when the object does not exist, True when a previous wizard run
-    created it; an object created outside the wizard is refused."""
+    created it; an object created outside the wizard is refused, or with
+    foreign_ok reported as False (left alone and not referenced)."""
     label = _KIND_LABELS[kind]
     result = _kubectl_json(["get", kind, name, "-n", namespace, "--ignore-not-found", "-o", "name"])
     if result.returncode:
@@ -134,6 +135,8 @@ def _wizard_owned(kind, namespace, name):
                            "-o", f"jsonpath={{.metadata.labels.{WIZARD_LABEL}}}"])
     if owned.returncode == 0 and owned.stdout.strip() == "true":
         return True
+    if foreign_ok:
+        return False
     raise RuntimeError(f"{label} '{name}' already exists; {_FOREIGN_HINTS[kind]}")
 
 
@@ -607,6 +610,16 @@ def configure(namespace, release, output, tag=None):
         result = _kubectl_json(["get", kind, name, "-n", namespace, "-o", "name"])
         if result.returncode:
             raise ValueError(f"Required model/signing reference is missing or inaccessible: {name}")
+
+    # Re-run with "skip": keep pointing at the models ConfigMaps a previous
+    # wizard run created, so Helm does not fall back to the placeholder models.
+    # First installs have none, and a ConfigMap the wizard did not create is
+    # not referenced, so those references stay empty as before.
+    if configure_llm == "skip":
+        for component in enabled:
+            name = prefix + ("rc-models" if component == "registry" else "oc-models")
+            if _wizard_owned("configmap", namespace, name, foreign_ok=True):
+                models_ref[component] = name
 
     print()
     print("  Setting up secrets (input is hidden)...")
