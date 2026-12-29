@@ -511,27 +511,26 @@ fi
 }
 
 # --- MetalLB ----------------------------------------------------------------
-if [ "$INSTALL_METALLB" = "true" ]; then
-    if "$KUBECTL" get namespace metallb-system >/dev/null 2>&1; then
-        log_info "MetalLB already installed, skipping"
-    else
-        log_info "Installing MetalLB offline..."
-        sed -e "s|quay.io/metallb/|${REG_HOST}/metallb/|g" \
-            -e "s|@sha256:[a-f0-9]*||g" \
-            "$BUNDLE_DIR/deps/manifests/metallb-native.yaml" >/tmp/openan-metallb.yaml
-        "$KUBECTL" apply -f /tmp/openan-metallb.yaml >/dev/null || { log_error "MetalLB apply failed"; exit 1; }
-        "$KUBECTL" -n metallb-system rollout status deploy/metallb-controller --timeout=180s || true
-        for _ in $(seq 1 24); do
-            "$KUBECTL" get crd ipaddresspools.metallb.io >/dev/null 2>&1 && break || true
-            sleep 5
-        done
+# Issue #81: the IPAddressPool and L2Advertisement are checked by MetalLB's
+# validating webhook, which the controller pod serves. The CRDs exist as soon
+# as the manifest is applied, but the webhook refuses connections until the
+# controller is running, so on a fresh cluster the first apply failed with
+# "connection refused". Wait for the controller (the v0.16.1 manifest names
+# the deployment "controller"), then retry the apply while the webhook
+# endpoint catches up.
+# The previous wait named a deployment that the manifest does not create, and
+# '|| true' hid the error, so it never waited.
+apply_metallb_pool() {
+    local pool="$1" attempt out=""
+    local tries="${METALLB_POOL_APPLY_TRIES:-12}" delay="${METALLB_POOL_APPLY_DELAY:-5}"
+    if "$KUBECTL" -n metallb-system get deployment controller >/dev/null 2>&1; then
+        log_info "Waiting for the MetalLB controller (up to 180s)"
+        if ! "$KUBECTL" -n metallb-system rollout status deployment/controller --timeout=180s; then
+            log_warn "MetalLB controller not ready after 180s; trying the pool anyway"
+        fi
     fi
-    if [ -z "$METALLB_POOL" ]; then
-        log_error "METALLB_POOL is empty — cannot configure the LoadBalancer pool"
-        exit 1
-    fi
-    log_info "Configuring MetalLB pool $METALLB_POOL"
-    "$KUBECTL" apply -f - <<EOF
+    for attempt in $(seq 1 "$tries"); do
+        if out="$("$KUBECTL" apply -f - 2>&1 <<EOF
 apiVersion: metallb.io/v1beta1
 kind: IPAddressPool
 metadata:
@@ -539,7 +538,7 @@ metadata:
   namespace: metallb-system
 spec:
   addresses:
-  - ${METALLB_POOL}
+  - ${pool}
 ---
 apiVersion: metallb.io/v1beta1
 kind: L2Advertisement
@@ -550,6 +549,40 @@ spec:
   ipAddressPools:
   - openan-pool
 EOF
+)"; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+        if [ "$attempt" -lt "$tries" ]; then
+            log_warn "MetalLB webhook not ready yet (attempt $attempt/$tries), retrying in ${delay}s"
+            sleep "$delay"
+        fi
+    done
+    printf '%s\n' "$out" >&2
+    log_error "Could not create the MetalLB pool after $tries attempts; check 'kubectl -n metallb-system get pods' and re-run"
+    exit 1
+}
+
+if [ "$INSTALL_METALLB" = "true" ]; then
+    if "$KUBECTL" get namespace metallb-system >/dev/null 2>&1; then
+        log_info "MetalLB already installed, skipping"
+    else
+        log_info "Installing MetalLB offline..."
+        sed -e "s|quay.io/metallb/|${REG_HOST}/metallb/|g" \
+            -e "s|@sha256:[a-f0-9]*||g" \
+            "$BUNDLE_DIR/deps/manifests/metallb-native.yaml" >/tmp/openan-metallb.yaml
+        "$KUBECTL" apply -f /tmp/openan-metallb.yaml >/dev/null || { log_error "MetalLB apply failed"; exit 1; }
+        for _ in $(seq 1 24); do
+            "$KUBECTL" get crd ipaddresspools.metallb.io >/dev/null 2>&1 && break || true
+            sleep 5
+        done
+    fi
+    if [ -z "$METALLB_POOL" ]; then
+        log_error "METALLB_POOL is empty — cannot configure the LoadBalancer pool"
+        exit 1
+    fi
+    log_info "Configuring MetalLB pool $METALLB_POOL"
+    apply_metallb_pool "$METALLB_POOL"
 fi
 
 # --- ingress-nginx ----------------------------------------------------------
