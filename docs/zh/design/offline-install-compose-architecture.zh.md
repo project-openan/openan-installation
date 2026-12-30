@@ -1,6 +1,6 @@
 # 离线Compose安装架构设计
 
-[English](../en/offline-install-compose-architecture.en.md) | 中文
+[English](../../en/design/offline-install-compose-architecture.en.md) | 中文
 
 ## 1. 概述
 

@@ -1,6 +1,6 @@
 # 离线Kubernetes安装架构设计
 
-[English](offline-install-architecture.en.md) | 中文
+[English](../../en/design/offline-install-architecture.en.md) | 中文
 
 ## 1. 概述
 
@@ -22,7 +22,7 @@
 
 ### 非目标
 
-- 集群创建（参考 [docs/KUBEADM_CLUSTER.md](../../containerized/offline-install/docs/KUBEADM_CLUSTER.md) 中仅作参考的离线kubeadm构建方案）。
+- 集群创建（参考 [docs/KUBEADM_CLUSTER.md](../../../containerized/offline-install/docs/KUBEADM_CLUSTER.md) 中仅作参考的离线kubeadm构建方案）。
 - 明文HTTP镜像仓库的containerd信任配置 —— 这是逐节点的手工前置条件（`docs/DEPENDENCIES.md` §2.2）；安装器只对本地节点做**探测**。
 - 零停机滚动语义：chart的Deployment使用 `Recreate`，升级期间会短暂停服（见部署契约）。
 - 在线/交互安装线与Compose安装线（见 [online-install-architecture.zh.md](online-install-architecture.zh.md) 与 [offline-install-compose-architecture.zh.md](offline-install-compose-architecture.zh.md)）。
@@ -120,10 +120,10 @@ flowchart LR
 
 - **配置**（`install.sh:146-193`）：仅当未指定 `--config` 且未加 `--yes` 时进入交互提示；密钥经 `/dev/tty` 掩码读取（`common.sh:88-112`）。`OC_ADMIN_PASSWORD` 是硬性门禁 —— OC在HTTP模式下没有凭证会拒绝启动（`install.sh:195-199`）。
 - **check-env**（`check-env.sh`，332行）：只读探测器 —— bundle校验和、工具链、集群、混合架构节点、存储模式、ingress、MetalLB地址池、containerd信任、按架构镜像tar、NTP/磁盘；可选LLM探测。`--soft` 模式永不以非零退出。
-- **确认 + 持久化**：生效配置回写 `config.env`（`config.env.example` 的37个键加save_config另回写的 `K8S_NAMESPACE`、`PUBLIC_TLS_SECRET`，共39个键，chmod 600），使重跑免交互。
+- **确认 + 持久化**：生效配置回写 `config.env`（`config.env.example` 的57个键加save_config另回写的 `K8S_NAMESPACE`、`PUBLIC_TLS_SECRET`，共59个键，chmod 600），使重跑免交互。
 - **私有镜像仓库**：唯一直接导入containerd的镜像（`ctr -n k8s.io images import`，`install.sh:335-343`）；registry自身以该本地镜像运行，`imagePullPolicy: Never`。
 - **推送镜像**：`push-images.sh` 使用crane —— 单架构tar直接推送到最终tag；多架构tar推送到 `<tag>-<arch>` 副tag，再用 `crane index append --insecure` 拼装manifest list（`push-images.sh:93-107`）。crane走明文HTTP，无需Docker守护进程。
-- **Helm upgrade --install**：生成 `config.values.yaml`（chmod 600）；release已存在时**原地升级** —— 复用既有基础设施与Secret、保留版本历史（`helm rollback` 可回退）。已渲染清单与部署values随时可用 `helm get manifest` / `helm get values` 取回。
+- **Helm upgrade --install**：生成 `config.values.yaml`（chmod 600）；release已存在时**原地升级** —— 复用既有基础设施与非LLM Secret，LLM 配置使用新的 revisioned Secret，保留版本历史（`helm rollback` 可回退）。已渲染清单与部署values随时可用 `helm get manifest` / `helm get values` 取回。
 - **验证**：所有Pod Running（60×5s）、registry catalog、可选示例智能体服务（`START_AGENTS_SERVER` → `kubectl exec` nohup启动 `samples/start_agents_server.py`，尽力而为），以及3条公开路径的HTTP smoke测试。
 
 ### 3.2 注册中心 / 编排中心（Deployment）
@@ -168,14 +168,17 @@ flowchart LR
     A[config.env 600<br/>或交互提示] --> B[install.sh 生效配置]
     B --> C[save_config<br/>config.env 600]
     B --> D[config.values.yaml 600<br/>生成的 values]
-    T[tool/gen_certs.py openssl<br/>CA + RC/OC/ingress 证书] --> S[安装器打标 Secrets<br/>rc/oc tls、ingress-client、<br/>public tls]
+    B --> L[llm_install.py + 共享 llm_contract<br/>版本化 LLM Secrets<br/>rc/oc-llm-keys-rev-hex]
+    L --> H[kubectl create -f - stdin]
+    H --> E
+    T[tool/gen_certs.py openssl<br/>CA + RC/OC/ingress 证书] --> S[安装器自有 Secrets<br/>rc/oc tls、ingress-client、<br/>public tls、db/admin]
     S --> D
     D --> E[Helm chart]
-    E --> F[stringData Secrets<br/>db / admin / llm api keys]
+    E --> F[Chart 渲染模型 ConfigMap<br/>registry-center-models /<br/>orchestration-center-models]
     E --> G[signing auto 模式<br/>genCA genSignedCert, lookup 复用]
 ```
 
-本线中Secrets按设计落盘（对比：在线向导将密钥保留在内存并经 `kubectl stdin` 传入）。所有生成物chmod 600且被gitignore（`config.env`、`config.values.yaml`）。
+LLM API Key 仅由 `llm_install.py` 从 `config.env` 或掩码交互提示读取，并经 `kubectl stdin` 写入版本化安装器自有 Secret，不会内联进 values 或 Chart 的 `stringData`；Chart 根据规范 values 渲染模型 ConfigMap。`config.env` 与生成 values 文件仍保持 chmod 600 且被 gitignore。
 
 ### 4.3 镜像流
 
@@ -192,13 +195,13 @@ flowchart TD
 
 ## 5. 配置契约
 
-### 5.1 config.env（37个键，安装器save_config另回写K8S_NAMESPACE、PUBLIC_TLS_SECRET两键）
+### 5.1 config.env（57个键；save_config 另回写 `PUBLIC_TLS_SECRET`）
 
-分组汇总（权威清单见 [config.env.example](../../containerized/offline-install/config.env.example)）：
+分组汇总（权威清单见 [config.env.example](../../../containerized/offline-install/config.env.example)）：
 
 | 分组 | 键 |
 |-------|------|
-| 目标 | `K8S_NAMESPACE`（save_config 回写，不在 example 中） |
+| 目标 | `K8S_NAMESPACE` |
 | 私有镜像仓库 | `INSTALL_REGISTRY`、`REGISTRY_NODE`、`REGISTRY_NODE_IP`、`REGISTRY_NODEPORT` |
 | 基础设施插件 | `INSTALL_METALLB`、`METALLB_POOL`、`INGRESS_HOST` |
 | 前端 | `FRONTEND_TYPE`（默认 `portal`） |
@@ -207,7 +210,7 @@ flowchart TD
 | 存储 | `STORAGE_MODE`、`STORAGE_CLASS`、`STORAGE_SIZE`、`HOSTPATH`、`STORAGE_NODE` |
 | 数据库 | `DB_TYPE`、`DB_PASSWORD`（必填，8+ 字符）；外部类型另需 `DB_HOST`/`DB_PORT` |
 | 镜像 | `REGISTRY_CENTER_IMAGE`、`ORCHESTRATION_CENTER_IMAGE`、`WORKFLOW_DESIGNER_IMAGE`、`PORTAL_IMAGE`、`POSTGRES_IMAGE`、`MYSQL_IMAGE`（registry 相对引用） |
-| LLM | `REGISTRY_CHAT_{MODEL,URL,APIKEY}`、`ORCH_CHAT_{MODEL,URL,APIKEY}`、`LLM_VALIDATE` |
+| LLM | `LLM_MODE`（`configure`/`keep`/`clear`）、`LLM_HANDOFF_FILE`、`REGISTRY_{CHAT,EMBED,RERANK}_{MODEL,URL,APIKEY}`、`ORCH_{CHAT,EMBED,RERANK}_{MODEL,URL,APIKEY}`、`ORCH_A2AT_{MODEL,BASE_URL,APIKEY}`、`LLM_VALIDATE` |
 | 其他 | `REGISTRY_SIGNATURE_VALIDATION_ENABLED`（false —— 明文 HTTP 拓扑下卡片不签名）、`START_AGENTS_SERVER` |
 
 ### 5.2 参数解析与覆盖顺序
@@ -241,7 +244,7 @@ server.conf  ->  server.properties  ->  REGISTRY_* / ORCH_* 环境变量
 
 ### 5.3 Secret引用模型
 
-安装器生成的values只引用Secret（`openan-db-credentials`、`openan-admin`、`openan-llm-keys` 及 §5.4的TLS系列）—— 任何密钥都不内联。chart自身保留每个凭证的直接Helm逃生口（`database.existingSecret` + `database.passwordKey`、`*.llm.*.existingSecret`、`orchestration.admin.existingSecret`、`registry.tls/signing.existingSecret`、`orchestration.tls.existingSecret`），并为不使用安装器的运维者提供从明文values渲染 `stringData` 的能力。models.yaml ConfigMap只引用环境变量名（`api_key_env`）—— 密钥永不内联。
+安装器生成的values只引用Secret（`openan-db-credentials`、`openan-admin`、版本化 LLM 密钥 Secret `<release>-rc-llm-keys-rev-<16 hex>` / `<release>-oc-llm-keys-rev-<16 hex>` 及 §5.4的TLS系列）—— 任何密钥都不内联。Chart 根据规范 values 渲染固定模型 ConfigMap `registry-center-models` / `orchestration-center-models`（或挂载外部 `modelsConfigMap`），覆盖 chat/embed/rerank；A2AT 协商配置由 `orchestration.a2atLlm` 渲染，其密钥存于 OC 版本化 Secret。models.yaml 只引用环境变量名（`api_key_env`）—— 密钥永不内联。chart 自身保留每个凭证的直接 Helm 逃生口（`database.existingSecret` + `database.passwordKey`、`*.llm.*.existingSecret` + `existingSecretKey`、`orchestration.a2atLlm.existingSecret` + `existingSecretKey`、`orchestration.admin.existingSecret`、`registry.tls/signing.existingSecret`、`orchestration.tls.existingSecret`）。安装器创建的 Secret/ConfigMap 使用统一所有权元数据（`app.kubernetes.io/managed-by=openan-installer` 与 `openan.kubernetes.io/installer`），不再使用旧安装器标签。旧共享 `openan-llm-keys`（`registry-chat`/`orch-chat` 键）、旧标签和旧模型 ConfigMap 仅作为一次性 `migrate-legacy` 的迁移输入；被取代的版本化 LLM Secret 与接管的旧模型 ConfigMap 在成功升级后标记 deprecated 并保留以支持 `helm rollback`，直到显式执行按 release 限定的 `cleanup`/`cleanup-legacy`（清理会禁用回滚到被清理版本）。
 
 ### 5.4 PKI
 
@@ -264,7 +267,7 @@ ingress **总是校验后端服务器证书**（针对共享CA，`proxy-ssl-veri
 | 控制项 | 实现 |
 |---------|----------------|
 | 密钥输入 | 交互时从 `/dev/tty` 逐字符掩码读取 |
-| 密钥静态存储 | `config.env`（创建时 umask 077）；生成的 values 文件**仅含引用**；安装器创建的 Secrets 带 `openan-offline-installer` 标签便于卸载清理 |
+| 密钥静态存储 | `config.env`（创建时 umask 077）；生成的 values 文件**仅含引用**；安装器创建的 Secret/ConfigMap 使用统一所有权元数据（`app.kubernetes.io/managed-by=openan-installer`、`openan.kubernetes.io/installer`）用于所有权检查和按 release 限定的清理；旧标签仅用于迁移 |
 | 必填凭证 | `OC_ADMIN_PASSWORD` 与 `DB_PASSWORD`（8+ 字符、无默认值）为硬性门禁；输入校验含 namespace（DNS 标签）、MetalLB 地址池格式与 INGRESS_HOST（仅 DNS 名） |
 | Shell 加固 | `set -euo pipefail`；所有尽力而为的探测都带 `|| true` 保护，使失败显式暴露而非被吞掉 |
 | registry 传输 | 因离线环境所限使用明文 HTTP；信任是文档化的逐节点 containerd 前置条件 |
@@ -274,13 +277,13 @@ ingress **总是校验后端服务器证书**（针对共享CA，`proxy-ssl-veri
 | bundle 完整性 | 对每个 bundle 文件生成 `SHA256SUMS`；check-env 在校验和不匹配时告警（warn）提示 bundle 可能损坏/不完整（检测损坏，不检测真伪） |
 | 卸载安全 | 每次删除都有 `--timeout` 边界；PV 按 `claimRef.namespace` 匹配而非名称；hostPath 数据永不触碰（打印手工 `rm -rf /data/openan-*` 提示） |
 
-> ![输入图片说明](figures/icon-note.gif) **说明：**<br />坦率说明：`load_config` **把config.env作为shell文件source**（`common.sh:144-145`）。本线没有“无shell求值”保证 —— 恶意的config.env会以安装器用户身份执行。缓解措施：该文件由运维者所有、chmod 600，且从不随bundle传输。（Compose线将同名文件按字面数据解析；见其架构文档。）
+> ![输入图片说明](../figures/icon-note.gif) **说明：**<br />坦率说明：`load_config` **把config.env作为shell文件source**（`common.sh:144-145`）。本线没有“无shell求值”保证 —— 恶意的config.env会以安装器用户身份执行。缓解措施：该文件由运维者所有、chmod 600，且从不随bundle传输。（Compose线将同名文件按字面数据解析；见其架构文档。）
 
 ---
 
 ## 7. 可扩展性
 
-- **新增chart values**：遵循 [chart/README.md](../../containerized/offline-install/chart/README.md)（完整参数表与权威ASCII图）；安装器生成的 `config.values.yaml` 是新config.env键的接线点。
+- **新增chart values**：遵循 [chart/README.md](../../../containerized/offline-install/chart/README.md)（完整参数表与权威ASCII图）；安装器生成的 `config.values.yaml` 是新config.env键的接线点。
 - **新增bundle镜像**：扩展 `build/build-offline.sh` 中的 `deps/infra-images.list` 以及check-env/push-images/install中的循环。
 - **专用ingress控制器**：已有控制器的集群可手工应用 `docs/ingress-nginx-openan.yaml`（IngressClass `openan-nginx`）—— 这是文档化的手工替代方案，不属于自动化流程。
 - **测试**：本线目前没有专用pytest模块（在线chart与Compose线承担自动化契约）；`check-env.sh --soft` 加对生成values做一次 `helm template` 干跑是实用的预检。
