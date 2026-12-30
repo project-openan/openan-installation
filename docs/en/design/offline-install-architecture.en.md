@@ -1,6 +1,6 @@
 # Offline Kubernetes Installation Architecture Design
 
-English | [中文](offline-install-architecture.zh.md)
+English | [中文](../../zh/design/offline-install-architecture.zh.md)
 
 ## 1. Overview
 
@@ -148,7 +148,7 @@ flowchart LR
   MetalLB pool, containerd trust, per-arch image tars, NTP/disk; optional
   LLM probe. `--soft` never exits non-zero.
 - **Confirm + persist**: the effective configuration round-trips to
-  `config.env` (all 37 keys, chmod 600) so re-runs are non-interactive.
+  `config.env` (all 57 keys, chmod 600) so re-runs are non-interactive.
 - **Private registry**: the only image imported directly into containerd
   (`ctr -n k8s.io images import`, `install.sh:235-243`); the registry itself
   runs from that local image with `imagePullPolicy: Never`.
@@ -273,16 +273,21 @@ flowchart LR
     A[config.env 600<br/>or interactive prompts] --> B[install.sh effective config]
     B --> C[save_config<br/>config.env 600]
     B --> D[config.values.yaml 600<br/>generated values]
-    T[tool/gen_certs.py openssl<br/>CA + RC/OC/ingress certs] --> S[installer-labeled Secrets<br/>rc/oc tls, ingress-client,<br/>public tls]
+    B --> L[llm_install.py + shared llm_contract<br/>revisioned LLM Secrets<br/>rc/oc-llm-keys-rev-hex]
+    L --> H[kubectl create -f - stdin]
+    H --> E
+    T[tool/gen_certs.py openssl<br/>CA + RC/OC/ingress certs] --> S[installer-owned Secrets<br/>rc/oc tls, ingress-client,<br/>public tls, db/admin]
     S --> D
     D --> E[Helm chart]
-    E --> F[stringData Secrets<br/>db / admin / llm api keys]
+    E --> F[Chart-rendered models ConfigMaps<br/>registry-center-models /<br/>orchestration-center-models]
     E --> G[signing auto mode<br/>genCA genSignedCert, lookup reuse]
 ```
 
-Secrets live on disk by design in this line (contrast: the online wizard
-keeps secrets in memory and pipes them to `kubectl stdin`). Everything
-generated is chmod 600 and gitignored (`config.env`, `config.values.yaml`).
+LLM API keys are read from `config.env` or masked prompts only by
+`llm_install.py` and submitted over `kubectl stdin` into revisioned
+installer-owned Secrets; they are never inlined into values or Chart
+`stringData`. The Chart renders the model ConfigMaps from canonical values.
+`config.env` and generated values files remain chmod 600 and gitignored.
 
 ### 4.3 Image flow
 
@@ -299,7 +304,7 @@ flowchart TD
 
 ## 5. Configuration Contract
 
-### 5.1 config.env (37 keys)
+### 5.1 config.env (57 keys; `save_config` also persists `PUBLIC_TLS_SECRET` when set)
 
 Grouped summary (authoritative list: `config.env.example`):
 
@@ -314,7 +319,7 @@ Grouped summary (authoritative list: `config.env.example`):
 | Storage | `STORAGE_MODE`, `STORAGE_CLASS`, `STORAGE_SIZE`, `HOSTPATH`, `STORAGE_NODE` |
 | Database | `DB_TYPE`, `DB_PASSWORD` (required, 8+); `DB_HOST`/`DB_PORT` for external types |
 | Images | `REGISTRY_CENTER_IMAGE`, `ORCHESTRATION_CENTER_IMAGE`, `WORKFLOW_DESIGNER_IMAGE`, `PORTAL_IMAGE`, `POSTGRES_IMAGE`, `MYSQL_IMAGE` (registry-relative) |
-| LLM | `REGISTRY_CHAT_{MODEL,URL,APIKEY}`, `ORCH_CHAT_{MODEL,URL,APIKEY}`, `LLM_VALIDATE` |
+| LLM | `LLM_MODE` (`configure`/`keep`/`clear`), `LLM_HANDOFF_FILE`, `REGISTRY_{CHAT,EMBED,RERANK}_{MODEL,URL,APIKEY}`, `ORCH_{CHAT,EMBED,RERANK}_{MODEL,URL,APIKEY}`, `ORCH_A2AT_{MODEL,BASE_URL,APIKEY}`, `LLM_VALIDATE` |
 | Misc | `REGISTRY_SIGNATURE_VALIDATION_ENABLED` (false — plain-HTTP topology, unsigned cards), `START_AGENTS_SERVER` |
 
 ### 5.2 Parameter resolution and override order
@@ -362,14 +367,29 @@ variables take precedence over it upstream anyway).
 ### 5.3 Secret reference model
 
 The installer-generated values reference Secrets exclusively
-(`openan-db-credentials`, `openan-admin`, `openan-llm-keys`, the TLS set of
-§5.4) — no secret is ever inlined. The chart itself retains the direct-helm
-escape hatches for every credential
-(`database.existingSecret` + `database.passwordKey`, `*.llm.*.existingSecret`,
-`orchestration.admin.existingSecret`, `registry.tls/signing.existingSecret`,
-`orchestration.tls.existingSecret`), plus `stringData` rendering from plain
-values for operators driving the chart without the installer. models.yaml
-ConfigMaps reference env names only (`api_key_env`) — keys are never inlined.
+(`openan-db-credentials`, `openan-admin`, revisioned LLM key Secrets
+`<release>-rc-llm-keys-rev-<16 hex>` / `<release>-oc-llm-keys-rev-<16 hex>`,
+and the TLS set of §5.4) — no secret is ever inlined. The Chart renders the
+fixed `registry-center-models` / `orchestration-center-models` ConfigMaps from
+canonical values (or mounts an external `modelsConfigMap`) covering
+chat/embed/rerank; A2AT negotiation settings are rendered from
+`orchestration.a2atLlm` with its key stored in the OC revisioned Secret.
+models.yaml references env names only (`api_key_env`) — keys are never
+inlined. The chart itself retains the direct-helm escape hatches for every
+credential
+(`database.existingSecret` + `database.passwordKey`, `*.llm.*.existingSecret` +
+`existingSecretKey`, `orchestration.a2atLlm.existingSecret` +
+`existingSecretKey`, `orchestration.admin.existingSecret`,
+`registry.tls/signing.existingSecret`, `orchestration.tls.existingSecret`).
+Installer-created Secrets/ConfigMaps use unified ownership metadata
+(`app.kubernetes.io/managed-by=openan-installer` plus
+`openan.kubernetes.io/installer`), not legacy installer labels. Legacy shared
+`openan-llm-keys` (with `registry-chat`/`orch-chat` keys), legacy labels and
+old model ConfigMaps are migration-only inputs consumed once by
+`migrate-legacy`; superseded revisioned LLM Secrets and adopted legacy model
+ConfigMaps are marked deprecated after a successful upgrade and retained for
+`helm rollback` until explicit release-scoped `cleanup`/`cleanup-legacy`
+(which disables rollback to cleaned revisions).
 
 ### 5.4 PKI
 
@@ -409,7 +429,7 @@ httpGet probes present no client certificate.
 | Control | Implementation |
 |---------|----------------|
 | Secret input | Masked char-by-char read from `/dev/tty` (interactive) |
-| Secret at rest | `config.env` (umask 077 at creation); generated values file contains **references only**; installer-created Secrets labeled `openan-offline-installer` for uninstall cleanup |
+| Secret at rest | `config.env` (umask 077 at creation); generated values file contains **references only**; installer-created Secrets/ConfigMaps use unified ownership metadata (`app.kubernetes.io/managed-by=openan-installer`, `openan.kubernetes.io/installer`) for ownership checks and release-scoped cleanup; legacy labels are migration-only |
 | Required credentials | `OC_ADMIN_PASSWORD` and `DB_PASSWORD` (8+ chars, no defaults) are hard gates; validated input includes namespace (DNS label), MetalLB pool format and INGRESS_HOST (DNS names only) |
 | Shell hardening | `set -euo pipefail`; every best-effort probe is `|| true`-guarded so failures surface instead of being swallowed |
 | Registry transport | Plain HTTP by necessity (air-gapped); trust is a documented per-node containerd prerequisite |

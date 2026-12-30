@@ -1,6 +1,6 @@
 # Offline Compose Installation Architecture Design
 
-English | [中文](offline-install-compose-architecture.zh.md)
+English | [中文](../../zh/design/offline-install-compose-architecture.zh.md)
 
 ## 1. Overview
 

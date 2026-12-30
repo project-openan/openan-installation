@@ -1,6 +1,6 @@
 # 在线安装架构设计
 
-[English](../en/online-install-architecture.en.md) | 中文
+[English](../../en/design/online-install-architecture.en.md) | 中文
 
 ## 1. 概述
 
@@ -21,9 +21,9 @@ chart是**生产制品** —— 可直接 `helm install -f deployment.yaml` 部�
 
 ### 非目标
 
-- 集群创建（见 [KUBEADM_CLUSTER.md](../../containerized/offline-install/docs/KUBEADM_CLUSTER.md)）。
+- 集群创建（见 [KUBEADM_CLUSTER.md](../../../containerized/offline-install/docs/KUBEADM_CLUSTER.md)）。
 - 离线/无外网部署（K8s线见 [offline-install-architecture.zh.md](offline-install-architecture.zh.md)，Docker Compose线见 [offline-install-compose-architecture.zh.md](offline-install-compose-architecture.zh.md)）。
-- registry-center / orchestration-center的镜像构建（见 [containerized/build/build.sh](../../containerized/build/build.sh)）；安装器可以调用它，但不拥有其逻辑。
+- registry-center / orchestration-center的镜像构建（见 [containerized/build/build.sh](../../../containerized/build/build.sh)）；安装器可以调用它，但不拥有其逻辑。
 
 ---
 
@@ -228,24 +228,24 @@ flowchart LR
     subgraph "configure.py"
         W[交互向导<br/>组件、镜像 tag、模型、<br/>签名、管理员密码；<br/>SQL/存储/主机名自动]
         CS[经 kubectl stdin<br/>创建 Secrets]
-        CM[经 kubectl stdin<br/>创建 ConfigMaps]
         V[写出非机密 values<br/>deployment.generated.json]
     end
 
     subgraph "Kubernetes"
-        S[Secrets<br/>pg、rc-runtime、oc-runtime、rc-credentials]
-        C[ConfigMaps<br/>rc-models、oc-models]
+        S[Secrets<br/>数据库/管理员/运行时/TLS +<br/>版本化 LLM 密钥 Secret]
+        C[Chart 渲染的 ConfigMap<br/>registry-center-models、<br/>orchestration-center-models]
         H[Helm release<br/>openan]
     end
 
     P1-->B-->P4-->P5
     P5-->W
-    W-->CS & CM & V
+    W-->CS & V
     P6-->H
-    CS & CM-->S & C
+    CS-->S
+    H-->C
 ```
 
-**密钥处理**：`configure.py` 用 `getpass`（TTY保护）输入，经 `kubectl create -f -` 以stdin JSON创建Secrets —— 密钥从不出现在命令行参数、环境文件或values文件中。生成的values文件（`deployment.generated.json`）只含非机密引用（Secret/ConfigMap名、镜像tag、主机名）。
+**密钥处理**：`configure.py` 用 `getpass`（TTY保护）输入，经 `kubectl create -f -` 以stdin JSON创建Secrets —— 密钥从不出现在命令行参数、环境文件或values文件中。生成的values文件（`deployment.generated.json`）只含非机密引用（Secret/ConfigMap名、镜像tag、主机名）。向导不创建模型 ConfigMap；Helm 根据规范 LLM values 渲染固定的 `registry-center-models` / `orchestration-center-models`（或挂载外部 `modelsConfigMap`），并通过 `llmRevision` 的 `checksum/llm` 滚动 Pod。安装器创建的 Secret 使用统一所有权元数据（`app.kubernetes.io/managed-by=openan-installer` 与 `openan.kubernetes.io/installer`）；旧安装器标签和旧共享 LLM 布局仅作为一次性 `migrate-legacy` 的迁移输入，被取代的版本化 LLM Secret 会标记 deprecated（保留以支持 `helm rollback`），直到显式执行按 release 限定的 `cleanup`/`cleanup-legacy`。
 
 **示例智能体服务**：部署编排中心后，安装器交互式提供在orchestration-center Pod内经 `kubectl exec` + `nohup` 启动演示智能体（`samples/start_agents_server.py`）的选项，然后健康检查8903端口（日志：`/tmp/agents-server.log`）。它镜像离线安装器的 `START_AGENTS_SERVER` 选项，但属于部署后便利功能而非chart资源：不受Helm调和，Pod重启或升级后不存活。
 
@@ -310,6 +310,7 @@ chart **从不生成凭证**。每个secret都是对既有Kubernetes Secret的�
 | `registry.tls.existingSecret` | `server.cer`、`server_key.pem`、`cert_pwd`、`trust.cer` | RC Pod（挂载文件） |
 | `registry.signing.existingSecret` | `sign.cer`、`sign_key.pem`、`cert_pwd` | RC Pod（挂载文件） |
 | `orchestration.runtimeSecret` | `OC_ADMIN_INITIAL_PASSWORD`、`REGISTRY_ACCESS_TOKEN` | OC Pod（envFrom） |
+| `registry.llm.<cap>.existingSecret` / `orchestration.llm.<cap>.existingSecret` / `orchestration.a2atLlm.existingSecret` | 专用能力密钥（`registry-llm-<cap>-api-key`、`orchestration-llm-<cap>-api-key`、`orchestration-a2at-api-key`） | RC/OC Pod 环境变量 |
 | `orchestration.registryClientSecret` | `trust.cer`、`client.cer`、`client_key.pem` | OC → RC TLS |
 | `orchestration.tls.existingSecret` | 同 RC TLS | OC Pod |
 | `frontend.backendTls.existingSecret` | `trust.cer`（+ `client.cer`、`client_key.pem`） | Designer nginx upstream 校验 |
@@ -318,6 +319,7 @@ chart **从不生成凭证**。每个secret都是对既有Kubernetes Secret的�
 
 | ConfigMap | 内容 | 被引用方 |
 |----------|---------|---------------|
+| Chart 渲染的默认 ConfigMap（未设置 `modelsConfigMap` 时） | `registry-center-models` / `orchestration-center-models` 的 `models.yaml` | RC/OC Pod（subPath 挂载） |
 | `registry.modelsConfigMap` | `models.yaml`（完整 LLM 配置） | RC Pod（subPath 挂载） |
 | `orchestration.modelsConfigMap` | `models.yaml` | OC Pod（subPath 挂载） |
 | `openan-frontend-nginx-config` | `default.conf`（nginx） | Designer Pod（仅 designer 模式） |
